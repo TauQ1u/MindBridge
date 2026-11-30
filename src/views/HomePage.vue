@@ -63,7 +63,6 @@ watch([loadState, activeId], () => {
   <main class="brain-home">
     <section class="brain-viewer" aria-label="全鼠脑三维模型">
       <WholeBrain3DAdapter ref="adapter" :selected-id="selectedId" @select="selectedId = $event" @load-state-change="loadState = $event" />
-      <div class="viewer-hint">拖拽旋转视角 · 单击激发信号涟漪 · 双击脑区查看介绍</div>
       <div v-if="loadState === 'loading'" class="viewer-mask">
         <strong>正在渲染小鼠脑三维图谱模型</strong>
         <span>模型装配中，请稍候…</span>
@@ -77,29 +76,28 @@ watch([loadState, activeId], () => {
     <aside class="brain-side">
       <section class="info-card">
         <span class="panel-caption">脑区结构介绍</span>
-        <h2>{{ info?.name }}<em v-if="info?.highlight" class="hl-tag">目标脑区</em></h2>
+        <h2>{{ info?.name }}</h2>
         <p class="info-en">{{ info?.englishName }}</p>
         <div class="info-image">
           <img v-if="snapshotUrl" :src="snapshotUrl" :alt="info?.name" />
           <div v-else class="info-image-empty"><span>{{ loadState === 'ready' ? '结构渲染图生成中…' : '模型加载中…' }}</span></div>
         </div>
-        <p class="info-desc">{{ info?.description }}</p>
+        <p :key="activeId" class="info-desc" tabindex="0" role="region" :aria-label="`${info?.name}简介`">{{ info?.description }}</p>
       </section>
 
       <section class="nav-card">
-        <span class="panel-caption">脑区导航 · 点击直接选中</span>
+        <span class="panel-caption">脑区结构</span>
         <div class="nav-list">
           <button v-for="item in BRAIN_STRUCTURES" :key="item.id" type="button"
             class="nav-item" :class="{ active: activeId === item.id }"
             @click="selectedId = item.id">
             <span>{{ item.name }}</span>
-            <em v-if="item.highlight" class="hl-tag">目标</em>
           </button>
         </div>
       </section>
 
       <button class="enter-btn" type="button" @click="enterWorkspace">
-        进入 mPFC 工作区 <b>→</b>
+        进入工作区 <b>→</b>
       </button>
     </aside>
 
@@ -110,7 +108,6 @@ watch([loadState, activeId], () => {
 <style scoped>
 .brain-home { height: calc(100vh - var(--topbar-h)); min-height: 640px; display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 14px; padding: 14px 16px; background: var(--bg); }
 .brain-viewer { position: relative; min-width: 0; overflow: hidden; border-radius: var(--radius-lg); background: #000; border: 1px solid var(--border); box-shadow: var(--shadow-sm); }
-.viewer-hint { position: absolute; z-index: 3; left: 50%; bottom: 18px; transform: translateX(-50%); padding: 7px 14px; border-radius: 8px; background: rgba(8,16,30,.85); border: 1px solid rgba(127,180,255,.3); color: #9db8d8; font-size: 14.5px; pointer-events: none; white-space: nowrap; }
 .viewer-mask { position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; background: #000; }
 .viewer-mask strong { color: #dbe7f5; font-size: 18px; }
 .viewer-mask span { color: #7d93b2; font-size: 14.5px; }
@@ -120,12 +117,12 @@ watch([loadState, activeId], () => {
 .panel-caption { font-size: 12px; letter-spacing: 1.6px; color: var(--text-faint); font-weight: 700; }
 .info-card { flex: 0 0 auto; }
 .info-card h2 { margin-top: 8px; font-size: 21px; color: var(--text-strong); display: flex; align-items: center; gap: 10px; }
-.hl-tag { font-style: normal; font-size: 12px; font-weight: 600; color: var(--brand-text); background: var(--brand-soft); border: 1px solid var(--brand-line); padding: 2px 8px; border-radius: var(--radius-full); }
 .info-en { margin-top: 3px; color: var(--text-faint); font-size: 13.5px; font-family: var(--font-mono); }
-.info-image { margin-top: 10px; border-radius: var(--radius); overflow: hidden; background: #f4f6fb; border: 1px solid var(--border); aspect-ratio: 16 / 7; display: grid; place-items: center; }
-.info-image img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.info-image { position: relative; margin-top: 10px; border-radius: var(--radius); overflow: hidden; background: #000; border: 1px solid var(--border); aspect-ratio: 16 / 7; display: grid; place-items: center; }
+.info-image img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
 .info-image-empty { color: var(--text-faint); font-size: 13.5px; }
-.info-desc { margin-top: 10px; color: var(--text-muted); font-size: 14px; line-height: 1.7; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.info-desc { margin-top: 10px; color: var(--text-muted); font-size: 14px; line-height: 1.7; max-height: 6.8em; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable; }
+.info-desc:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; border-radius: 4px; }
 
 .nav-card { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .nav-list { margin-top: 10px; display: grid; gap: 6px; overflow: auto; }

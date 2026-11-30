@@ -30,7 +30,7 @@ async function onLogout() {
 
 const space = computed(() => {
   switch (route.name) {
-    case 'home': return '全鼠脑总览'
+    case 'home': return ''
     case 'processing': return 'mPFC / 数据处理'
     case 'review': return 'mPFC / 一致性复核'
     case 'analysis': return 'mPFC / 多条件对比分析'
@@ -60,11 +60,10 @@ function onReport() {
       <div class="topbar__brand" @click="router.push('/')">
         <div class="brand-mark"><span></span><span></span><span></span></div>
         <div class="brand-copy">
-          <strong>MindBridge</strong>
-          <small>神经科学分析工作站</small>
+          <strong>Mind Bridge</strong>
         </div>
       </div>
-      <span class="topbar__space">/ {{ space }}</span>
+      <span v-if="space" class="topbar__space">/ {{ space }}</span>
       <span v-if="context" class="topbar__context">{{ context }}</span>
       <div class="topbar__right">
         <span v-if="showTimestamp" class="topbar__clock mono">{{ formatTimestamp(store.currentTimestamp) }}</span>
@@ -91,7 +90,6 @@ function onReport() {
 .brand-mark span:first-child { width: 6px; height: 6px; }
 .brand-copy { display:flex; flex-direction:column; line-height: 1.05; }
 .brand-copy strong { color: var(--text-strong); font-size: 18px; letter-spacing: -.2px; }
-.brand-copy small { color: var(--text-faint); font-size: 11px; letter-spacing: 1px; margin-top: 3px; }
 .topbar__space { margin-left: 14px; color: var(--text-muted); font-size: 15.5px; flex: 0 0 auto; white-space: nowrap; }
 .topbar__context { margin-left: 18px; padding-left: 18px; border-left: 1px solid var(--border); font-family: var(--font-sans); color: var(--text-muted); font-size: 13px; max-width: 340px; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topbar__right { margin-left: auto; display: flex; align-items: center; gap: 14px; flex: 0 0 auto; }

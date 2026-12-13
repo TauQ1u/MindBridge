@@ -3,11 +3,12 @@ import { computed, ref, watch } from 'vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { formatTimestamp } from '@/utils/time'
 import { withBehaviorZh, withSleepZh } from '@/utils/behaviorLabels'
+import { experimentTime, videoTime } from '@/utils/review'
 import { apiUrl } from '@/services/api/http'
 
 const emit = defineEmits<{ selectData: [] }>()
 const store = useWorkspaceStore()
-const videoSrc = computed(() => store.selectedExperiment ? apiUrl(`/api/artifacts/${store.selectedExperiment.condition}.raw.video`) : '')
+const videoSrc = computed(() => store.hasImportedData && store.selectedExperiment ? apiUrl(`/api/artifacts/${store.selectedExperiment.condition}.raw.video`) : '')
 const video = ref<HTMLVideoElement | null>(null)
 const videoFailed = ref(false)
 
@@ -32,11 +33,13 @@ const overlay = computed(() => {
 })
 
 // currentTimestamp → video：播放时由原生视频时钟推进，暂停/拖动时执行精确 seek
-watch(() => store.currentTimestamp, (timestamp) => {
+function seekVideo() {
   const el = video.value
-  if (!el || store.playing || !Number.isFinite(timestamp)) return
-  if (Math.abs(el.currentTime - timestamp) > 0.08) el.currentTime = timestamp
-})
+  if (!el || store.playing || !store.timeline.length) return
+  const time = videoTime(store.timeline, store.currentTimestamp)
+  if (Math.abs(el.currentTime - time) > 0.001) el.currentTime = time
+}
+watch(() => store.currentTimestamp, seekVideo)
 
 // 播放状态联动：store.playing 是唯一播放控制源
 watch(() => store.playing, (playing) => {
@@ -44,7 +47,7 @@ watch(() => store.playing, (playing) => {
   if (!el) return
   if (playing) {
     el.playbackRate = store.playbackSpeed
-    void el.play().catch(() => { /* 浏览器自动播放限制：时间轴仍由统一时钟驱动 */ })
+    void el.play().catch(() => store.setPlaying(false))
   } else {
     el.pause()
   }
@@ -56,10 +59,10 @@ watch(videoSrc, () => { videoFailed.value = false })
 let lastPublishedTime = -1
 function onTimeUpdate() {
   const time = video.value?.currentTime
-  if (time == null || !Number.isFinite(time)) return
+  if (!store.playing || time == null || !Number.isFinite(time)) return
   if (Math.abs(time - lastPublishedTime) < 0.033 && store.playing) return
   lastPublishedTime = time
-  store.setTimestamp(time)
+  store.setTimestamp(experimentTime(store.timeline, time))
 }
 </script>
 
@@ -67,7 +70,7 @@ function onTimeUpdate() {
   <section class="video-panel">
     <div class="video-stage" v-if="videoSrc && !videoFailed">
       <video ref="video" :src="videoSrc" crossorigin="use-credentials" muted preload="metadata" playsinline
-        @timeupdate="onTimeUpdate" @error="videoFailed = true"
+        @loadedmetadata="seekVideo" @timeupdate="onTimeUpdate" @error="videoFailed = true"
         @play="store.setPlaying(true)" @pause="store.setPlaying(false)"></video>
       <span class="video-time mono">{{ formatTimestamp(store.currentTimestamp) }}</span>
       <div class="video-overlay" v-if="overlay">

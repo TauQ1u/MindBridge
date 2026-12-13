@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onBeforeUnmount, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import MPFCViewerContainer from '@/components/workspace/MPFCViewerContainer.vue'
 import VideoPreview from '@/components/workspace/VideoPreview.vue'
@@ -17,14 +17,20 @@ const modalOpen = ref(false)
 const reportMsg = ref('')
 const figureMode = ref(false)
 
-onMounted(async () => {
-  await store.loadExperiments()
-  await store.loadWorkspaceData()
-})
+async function load() {
+  try {
+    await store.loadExperiments()
+    await store.loadWorkspaceData()
+  } catch (error) {
+    store.workspaceError = error instanceof Error ? error.message : '实验清单读取失败'
+  }
+}
+onMounted(load)
+onBeforeUnmount(() => store.setPlaying(false))
 
 async function generateReport() {
   await store.generateReport()
-  reportMsg.value = store.report.status === 'ready' ? '报告已生成，可下载。' : '报告生成失败。'
+  reportMsg.value = store.report.status === 'ready' ? '报告已生成，可下载。' : store.report.error || '报告生成失败。'
   setTimeout(() => { reportMsg.value = '' }, 3000)
 }
 </script>
@@ -34,9 +40,11 @@ async function generateReport() {
     <div class="mode-bar">
       <nav>
         <button class="active">3D 工作区</button>
+        <button v-if="store.hasImportedData" @click="router.push('/mpfc/condition/' + store.selectedExperiment?.condition)">单条件分析</button>
         <button :disabled="store.loadedExperiments.length < 2" @click="router.push('/analysis')">多条件对比分析</button>
       </nav>
     </div>
+    <p v-if="store.workspaceError" role="alert">{{ store.workspaceError }} <button @click="load">重试</button></p>
     <div class="workspace-grid" :class="{ 'figure-mode': figureMode }">
       <!-- 左列 28%：行为视频（上）+ 数据看板（下） -->
       <section class="col-left" :class="{ 'figure-mode': figureMode }">
@@ -50,8 +58,6 @@ async function generateReport() {
           <MPFCViewerContainer
             :has-data="store.hasImportedData"
             :condition="store.selectedExperiment?.displayName || store.selectedExperiment?.condition"
-            :condition-id="store.selectedExperiment?.condition"
-            :current-timestamp="store.currentTimestamp"
             :selected-neuron-id="store.selectedNeuron?.id"
             :highlight-mode="store.moduleHighlightMode"
             :highlight-neuron-ids="store.highlightedNeuronIds"
@@ -86,12 +92,12 @@ async function generateReport() {
           <NeuronDetailPanel v-if="store.activeDrawer === 'neuron'" />
           
           <div v-else class="report-panel">
-            <p>汇总当前已导入并完成复核的全部实验条件，由后端生成报告并下载。</p>
+            <p>汇总当前已导入并完成复核的全部实验条件，按定稿标签生成 Markdown 报告。</p>
             <AppButton variant="primary" icon="download" :disabled="!store.hasImportedData || store.report.status === 'generating'" @click="generateReport">
               {{ store.report.status === 'generating' ? '正在生成…' : '生成分析报告' }}
             </AppButton>
-            <a v-if="store.report.status === 'ready' && store.report.url" class="report-download" :href="store.report.url" download>下载报告</a>
-            <span v-if="reportMsg" class="report-msg">{{ reportMsg }}</span>
+            <a v-if="store.report.status === 'ready' && store.report.url" class="report-download" :href="store.report.url" :download="store.report.id + '.md'">下载报告</a>
+            <span v-if="reportMsg" class="report-msg" :class="{ failed: store.report.status === 'failed' }">{{ reportMsg }}</span>
           </div>
         </div>
       </aside>
@@ -134,5 +140,17 @@ async function generateReport() {
 @media (max-width: 1500px) {
   .workspace-grid.figure-mode { grid-template-columns: minmax(440px, 42%) minmax(0, 1fr); }
   .workspace-grid.figure-mode .col-right { display: none; }
+}
+.report-msg.failed { color:#ac3142; }
+@media (max-width:760px) {
+  .workspace-grid, .workspace-grid.figure-mode { display:flex; flex-direction:column; padding:10px; }
+  .workspace-grid.figure-mode .col-right { display:flex; }
+  .col-right { order:-1; }
+  .col-left :deep(.dashboard) { max-height:460px; }
+  .mode-bar { padding:7px; }
+  .mode-bar nav { flex-wrap:wrap; }
+  .mode-bar nav button { padding:6px 8px; }
+  .timeline-dock { position:sticky; bottom:0; z-index:8; padding:6px 10px; }
+  .detail-drawer { width:min(360px,100vw); }
 }
 </style>

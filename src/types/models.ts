@@ -25,6 +25,8 @@ export interface Experiment {
   discovered: boolean
   imported: boolean
   dataNature?: string
+  resultVersion?: string
+  labelVersion?: string
   /** 最近一次处理任务（后端提供时据此决定“开始处理 / 查看结果”） */
   latestRun?: { runId: string; status: RunStatus; resultVersion?: string }
   /** 复核完成状态（后端 review-status 接口补充） */
@@ -60,9 +62,20 @@ export interface TimelineFrame {
   frameId: number
   timestamp: number
   videoLabel: string
-  videoConf: number
+  videoConf: number | null
   neuralLabel: string
-  neuralConf: number
+  neuralConf: number | null
+  eegStage: string
+  eegConf: number | null
+  neuralStage: string
+  neuralStageConf: number | null
+  reviewType: string
+  reasons: string[]
+  endTime: number
+  videoFrameStart: number
+  eegSampleStart: number
+  eegSampleEnd: number
+  seamBefore: boolean
   sleepStage: string
   disagreement: boolean
   reviewed: boolean
@@ -208,4 +221,5 @@ export interface ReportTask {
   id: string
   status: 'idle' | 'generating' | 'ready' | 'failed'
   url?: string
+  error?: string
 }

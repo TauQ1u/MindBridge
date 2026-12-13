@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { getBehaviorConfig } from '@neuron3d/neuron/neuronUtils'
+import type { ActivityNorm } from '@/services/api/visualizationApi'
+import { indexAt } from '@/utils/review'
+import { getBehaviorConfig, normalizedActivity } from '@neuron3d/neuron/neuronUtils'
 import type { NeuronFrame } from '@neuron3d/neuron/neuronUtils'
 import { formatTimestamp } from '@/utils/time'
 
@@ -13,6 +15,7 @@ import { formatTimestamp } from '@/utils/time'
 
 const props = defineProps<{
   frames: NeuronFrame[]
+  norm: ActivityNorm
   currentTimestamp: number
 }>()
 const emit = defineEmits<{ seek: [timestamp: number] }>()
@@ -20,13 +23,16 @@ const emit = defineEmits<{ seek: [timestamp: number] }>()
 const heatmapCanvas = ref<HTMLCanvasElement | null>(null)
 
 const frameCount = computed(() => props.frames.length)
-const duration = computed(() => frameCount.value > 0 ? Number(props.frames[frameCount.value - 1].stamp) : 0)
+const duration = computed(() => {
+  const last = props.frames[frameCount.value - 1]?.clock
+  return last ? last.timestamp + (last.eegSampleEnd - last.eegSampleStart) / 1000 : 0
+})
 
 const behaviorKeys = computed(() => props.frames.map((frame) => (frame.behavior || 'unknown').toLowerCase()))
 const sleepKeys = computed(() => props.frames.map((frame) => (frame.sleepStage || '').toLowerCase()))
 const seamIndexes = computed(() => props.frames.map((frame, index) => (frame.seamBefore ? index : -1)).filter((index) => index > 0))
 
-/* 钙活动热图：逐神经元 min-max 归一化，安静 = 浅色，兴奋 = 红 */
+/* 钙活动热图：逐神经元 P5 / P95 归一化，安静 = 浅色，兴奋 = 红 */
 function drawHeatmap() {
   const canvas = heatmapCanvas.value
   const frames = props.frames
@@ -43,18 +49,8 @@ function drawHeatmap() {
 
   const image = ctx.createImageData(cols, rows)
   ids.forEach((id, row) => {
-    let min = Infinity
-    let max = -Infinity
-    const values = frames.map((frame) => {
-      const value = frame.values[id]
-      const v = typeof value === 'number' && Number.isFinite(value) ? value : 0
-      if (v < min) min = v
-      if (v > max) max = v
-      return v
-    })
-    const range = Math.max(max - min, 1e-9)
-    values.forEach((value, col) => {
-      const t = (value - min) / range
+    frames.forEach((frame, col) => {
+      const t = normalizedActivity(frame.values[id], props.norm[id]) ?? 0
       const offset = (row * cols + col) * 4
       // 浅灰白 → 深红
       image.data[offset] = Math.round(244 - t * 200)
@@ -68,7 +64,8 @@ function drawHeatmap() {
 
 const cursorPct = computed(() => {
   if (frameCount.value < 2 || duration.value <= 0) return 0
-  return Math.min(100, Math.max(0, (props.currentTimestamp / duration.value) * 100))
+  const index = indexAt(props.frames, props.currentTimestamp, frame => Number(frame.stamp))
+  return ((index + .5) / frameCount.value) * 100
 })
 
 onMounted(() => { drawHeatmap() })
@@ -76,9 +73,11 @@ watch(() => props.frames, () => { drawHeatmap() })
 
 function onFigureClick(event: MouseEvent) {
   if (duration.value <= 0) return
-  const target = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const target = heatmapCanvas.value?.getBoundingClientRect()
+  if (!target) return
   const ratio = Math.min(1, Math.max(0, (event.clientX - target.left) / target.width))
-  emit('seek', ratio * duration.value)
+  const index = Math.min(frameCount.value - 1, Math.max(0, Math.floor(ratio * frameCount.value)))
+  emit('seek', Number(props.frames[index].stamp))
 }
 
 const bandColor = (key: string) => getBehaviorConfig(key).color
@@ -96,7 +95,7 @@ const bandTitle = (key: string) => getBehaviorConfig(key).meaning
         <span v-for="(key, index) in band.keys" :key="index" class="sync-cell"
           :style="{ background: bandColor(key) }" :title="`${bandTitle(key)} · ${formatTimestamp(Number(frames[index].stamp))}`" />
         <span v-for="index in seamIndexes" :key="'seam-' + index" class="sync-seam"
-          :style="{ left: `${(index / Math.max(frameCount - 1, 1)) * 100}%` }" title="数据片段分界" />
+          :style="{ left: `${(index / Math.max(frameCount, 1)) * 100}%` }" title="数据片段分界" />
       </div>
     </div>
 
@@ -107,7 +106,7 @@ const bandTitle = (key: string) => getBehaviorConfig(key).meaning
       </div>
     </div>
 
-    <span class="sync-cursor" :style="{ left: `calc(64px + (100% - 70px) * ${(cursorPct / 100).toFixed(4)})` }" />
+    <span class="sync-cursor" :style="{ left: `calc(70px + (100% - 70px) * ${(cursorPct / 100).toFixed(4)})` }" />
 
     <div class="sync-foot">
       <span>上方看状态，下方看神经活动强弱 · 点击任意位置可跳转 · 灰虚线表示数据片段分界</span>

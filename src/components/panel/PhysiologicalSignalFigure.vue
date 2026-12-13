@@ -1,235 +1,148 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { NeuronFrame } from '@neuron3d/neuron/neuronUtils'
 import { signalApi, type EegEmgData } from '@/services/api/signalApi'
-import { formatTimestamp } from '@/utils/time'
-
-/* EEG/EMG 合并视图：只保留一张当前时刻同步信号图，降低读图门槛。 */
+import { indexAt } from '@/utils/review'
 
 const props = defineProps<{
   conditionId: string
   frames: NeuronFrame[]
   currentTimestamp: number
+  neuronId?: string
 }>()
-const CHANNELS = [
-  { key: 'EEG1', label: '脑电 1', color: '#2f7ef7' },
-  { key: 'EEG2', label: '脑电 2', color: '#8b5cf6' },
-  { key: 'EMG', label: '肌肉活动', color: '#f97316' },
+const channels = [
+  { key: 'eeg1', label: 'EEG1', color: '#2f7ef7' },
+  { key: 'eeg2', label: 'EEG2', color: '#8053cf' },
+  { key: 'emg', label: 'EMG', color: '#d96416' },
+  { key: 'activ', label: 'Activ', color: '#008777' },
 ] as const
+const canvas = ref<HTMLCanvasElement | null>(null)
+const data = shallowRef<EegEmgData | null>(null)
+const error = ref('')
+const index = computed(() => indexAt(props.frames, props.currentTimestamp, frame => Number(frame.stamp)))
+const tick = computed(() => props.frames[index.value]?.clock)
+let token = 0
 
-/** 局部窗口 = 当前时刻前后各 3 个主时钟格 */
-const DETAIL_SPAN_FRAMES = 3
-
-const data = ref<EegEmgData | null>(null)
-const loadState = ref<'idle' | 'loading' | 'success' | 'error'>('idle')
-const errorMessage = ref('')
-const detailCanvas = ref<HTMLCanvasElement | null>(null)
-
-const frameCount = computed(() => props.frames.length)
-const duration = computed(() => frameCount.value > 0 ? Number(props.frames[frameCount.value - 1].stamp) : 0)
-const dt = computed(() => {
-  if (frameCount.value < 2) return 0.52
-  const delta = (duration.value - Number(props.frames[0].stamp)) / (frameCount.value - 1)
-  return delta > 0 ? delta : 0.52
-})
-let loadToken = 0
 async function load() {
-  const token = ++loadToken
-  loadState.value = 'loading'
-  errorMessage.value = ''
+  const id = ++token
+  data.value = null
+  error.value = ''
   try {
     const result = await signalApi.loadEegEmg(props.conditionId)
-    if (token !== loadToken) return
-    data.value = result
-    loadState.value = 'success'
-  } catch (error) {
-    if (token !== loadToken) return
-    loadState.value = 'error'
-    errorMessage.value = error instanceof Error ? error.message : '生理信号加载失败'
+    if (id === token) data.value = result
+  } catch (e) {
+    if (id === token) error.value = e instanceof Error ? e.message : '信号加载失败'
   }
 }
 
-function channelValues(source: EegEmgData, key: string): Float32Array {
-  switch (key) {
-    case 'EEG1': return source.eeg1
-    case 'EEG2': return source.eeg2
-    case 'EMG': return source.emg
-    default: return source.activ
-  }
+function range(samples: number[]) {
+  const sorted = samples.filter(Number.isFinite).sort((a, b) => a - b)
+  const low = sorted[Math.floor(sorted.length * .01)] ?? 0
+  const high = sorted[Math.floor(sorted.length * .99)] ?? 1
+  return { low, span: Math.max(high - low, .00001) }
 }
+const limits = computed(() => channels.map(({ key }) => {
+  const values = data.value?.[key]
+  const samples: number[] = []
+  if (values) for (let i = 0; i < values.length; i += 37) samples.push(values[i])
+  return range(samples)
+}))
+const calcium = computed(() => {
+  const id = props.neuronId
+  return id ? range(props.frames.map(f => f.values[id] ?? NaN)) : null
+})
 
-/** 稳健显示范围：全程 P1 / P99 */
-function robustRange(values: Float32Array) {
-  const sample: number[] = []
-  for (let i = 0; i < values.length; i += 37) sample.push(values[i])
-  sample.sort((a, b) => a - b)
-  const lo = sample[Math.floor(sample.length * 0.01)] ?? 0
-  const hi = sample[Math.floor(sample.length * 0.99)] ?? 1
-  return { lo, hi: hi > lo ? hi : lo + 1 }
-}
-
-interface Envelope { min: Float32Array; max: Float32Array; mean: Float32Array; lo: number; hi: number }
-
-/** 全程包络：每个主时钟格对应采样区间的 min / max / mean */
-function computeEnvelopes(source: EegEmgData): Envelope[] {
-  const sr = source.sampleRate
-  return CHANNELS.map((channel) => {
-    const values = channelValues(source, channel.key)
-    const min = new Float32Array(frameCount.value)
-    const max = new Float32Array(frameCount.value)
-    const mean = new Float32Array(frameCount.value)
-    for (let frame = 0; frame < frameCount.value; frame += 1) {
-      const start = Math.min(Math.floor(frame * dt.value * sr), values.length)
-      const end = Math.min(Math.floor((frame + 1) * dt.value * sr), values.length)
-      let lo = Infinity
-      let hi = -Infinity
-      let sum = 0
-      for (let i = start; i < end; i += 1) {
-        const value = values[i]
-        if (value < lo) lo = value
-        if (value > hi) hi = value
-        sum += value
-      }
-      if (end > start) {
-        min[frame] = lo; max[frame] = hi; mean[frame] = sum / (end - start)
-      } else {
-        const value = values[Math.min(start, values.length - 1)] ?? 0
-        min[frame] = value; max[frame] = value; mean[frame] = value
-      }
-    }
-    return { min, max, mean, ...robustRange(values) }
-  })
-}
-
-let envelopes: Envelope[] | null = null
-
-function drawDetail() {
-  const canvas = detailCanvas.value
-  const source = data.value
-  if (!canvas || !source || !envelopes || frameCount.value < 2) return
-  const cssWidth = Math.max(canvas.parentElement?.clientWidth ?? 720, 240)
-  const cssHeight = 270
+function draw() {
+  const el = canvas.value
+  const ctx = el?.getContext('2d')
+  const point = tick.value
+  if (!ctx || !el || !point || !el.clientWidth) return
+  const w = el.clientWidth, h = el.clientHeight
   const dpr = Math.min(window.devicePixelRatio, 2)
-  canvas.width = cssWidth * dpr
-  canvas.height = cssHeight * dpr
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return
+  el.width = Math.round(w * dpr)
+  el.height = Math.round(h * dpr)
   ctx.scale(dpr, dpr)
-  ctx.clearRect(0, 0, cssWidth, cssHeight)
-
-  const sr = source.sampleRate
-  const centerTime = props.currentTimestamp
-  const windowSeconds = DETAIL_SPAN_FRAMES * dt.value
-  const startTime = Math.max(centerTime - windowSeconds, 0)
-  const endTime = Math.min(centerTime + windowSeconds, source.duration)
-  const startSample = Math.floor(startTime * sr)
-  const endSample = Math.min(Math.floor(endTime * sr), source.eeg1.length - 1)
-
-  const labelWidth = 48
-  const plotWidth = cssWidth - labelWidth - 8
-  const rows = 3
-  const rowHeight = cssHeight / rows
-  const xOf = (sample: number) => labelWidth + ((sample - startSample) / Math.max(endSample - startSample, 1)) * plotWidth
-
-  for (let row = 0; row < rows; row += 1) {
-    const channel = CHANNELS[row]
-    const envelope = envelopes[row]
-    const values = channelValues(source, channel.key)
-    const top = row * rowHeight
-    const mid = top + rowHeight / 2
-    const half = rowHeight / 2 - 5
-    const span = envelope.hi - envelope.lo
-    const yOf = (value: number) => mid - ((value - envelope.lo) / span - 0.5) * 2 * half
-
-    ctx.strokeStyle = 'rgba(23,35,61,.14)'
-    ctx.beginPath(); ctx.moveTo(labelWidth, mid); ctx.lineTo(cssWidth - 8, mid); ctx.stroke()
-
+  const frames = props.frames
+  let first = index.value, last = first
+  while (first > 0 && first > index.value - 6 && !frames[first].seamBefore) first--
+  while (last + 1 < frames.length && last < index.value + 6 && !frames[last + 1].seamBefore) last++
+  const start = frames[first].clock!.eegSampleStart
+  const end = frames[last].clock!.eegSampleEnd
+  const left = 52, right = w - 10
+  const x = (sample: number) => left + (sample - start) / (end - start) * (right - left)
+  const rowH = (h - 22) / (channels.length + (props.neuronId ? 1 : 0))
+  ctx.fillStyle = '#e3edff'
+  ctx.fillRect(x(point.eegSampleStart), 0, x(point.eegSampleEnd) - x(point.eegSampleStart), h - 22)
+  ctx.font = '600 12px Consolas, monospace'
+  ctx.textBaseline = 'middle'
+  const axis = (i: number, label: string, color: string, limits: { low: number; span: number }) => {
+    const top = rowH * i
+    ctx.fillStyle = color
+    ctx.fillText(label, 6, top + rowH / 2)
+    ctx.fillStyle = '#e1e7f1'
+    ctx.fillRect(left, top + rowH / 2, right - left, 1)
+    ctx.strokeStyle = color
     ctx.beginPath()
-    for (let sample = startSample; sample <= endSample; sample += 1) {
-      const x = xOf(sample)
-      const y = yOf(values[sample])
-      if (sample === startSample) ctx.moveTo(x, y); else ctx.lineTo(x, y)
+    return (v: number) => top + rowH * (.9 - .8 * Math.max(0, Math.min(1, (v - limits.low) / limits.span)))
+  }
+  if (props.neuronId && calcium.value) {
+    const y = axis(0, 'ΔF/F', '#143568', calcium.value)
+    let connected = false
+    for (let j = first; j <= last; j++) {
+      const v = frames[j].values[props.neuronId]
+      if (v == null) { connected = false; continue }
+      const px = x(frames[j].clock!.eegSampleStart)
+      if (connected) ctx.lineTo(px, y(v))
+      else ctx.moveTo(px, y(v))
+      ctx.fillStyle = '#143568'
+      ctx.fillRect(px - 2, y(v) - 2, 4, 4)
+      connected = true
     }
-    ctx.strokeStyle = channel.color
-    ctx.lineWidth = 1
     ctx.stroke()
-
-    ctx.fillStyle = channel.color
-    ctx.font = '600 13px sans-serif'
-    ctx.textAlign = 'left'
-    ctx.textBaseline = 'middle'
-    ctx.fillText(channel.label, 6, mid)
   }
-
-  const cursorX = xOf(Math.min(Math.max(Math.floor(centerTime * sr), startSample), endSample))
-  ctx.strokeStyle = '#17233d'
-  ctx.lineWidth = 1
-  ctx.beginPath(); ctx.moveTo(cursorX, 0); ctx.lineTo(cursorX, cssHeight); ctx.stroke()
-
-  ctx.fillStyle = '#64748f'
+  channels.forEach((channel, i) => {
+    const y = axis(i + Number(!!props.neuronId), channel.label, channel.color, limits.value[i])
+    const values = data.value?.[channel.key]
+    if (!values) return
+    for (let j = start; j < Math.min(end, values.length); j++) {
+      if (j === start) ctx.moveTo(x(j), y(values[j]))
+      else ctx.lineTo(x(j), y(values[j]))
+    }
+    ctx.stroke()
+  })
+  ctx.fillStyle = '#1d64d8'
+  ctx.fillRect(x(point.eegSampleStart), 0, 1.5, h - 22)
+  ctx.fillStyle = '#536888'
   ctx.font = '12px Consolas, monospace'
-  ctx.textAlign = 'left'
-  ctx.fillText(`${startTime.toFixed(2)} s`, labelWidth, cssHeight - 5)
+  ctx.fillText(Number(frames[first].stamp).toFixed(2) + ' s', left, h - 10)
   ctx.textAlign = 'right'
-  ctx.fillText(`${endTime.toFixed(2)} s`, cssWidth - 8, cssHeight - 5)
+  ctx.fillText((Number(frames[last].stamp) + (end - frames[last].clock!.eegSampleStart) / (data.value?.sampleRate || 1000)).toFixed(2) + ' s', right, h - 10)
 }
 
-function redraw() {
-  drawDetail()
-}
-
-let resizeObserver: ResizeObserver | null = null
-onMounted(async () => {
-  await load()
-  if (data.value) envelopes = computeEnvelopes(data.value)
-  redraw()
-  if (detailCanvas.value?.parentElement) {
-    resizeObserver = new ResizeObserver(() => redraw())
-    resizeObserver.observe(detailCanvas.value.parentElement)
-  }
+let observer: ResizeObserver | undefined
+onMounted(() => {
+  observer = new ResizeObserver(draw)
+  if (canvas.value) observer.observe(canvas.value)
 })
-watch(() => props.conditionId, async () => {
-  envelopes = null
-  await load()
-  if (data.value) envelopes = computeEnvelopes(data.value)
-  redraw()
-})
-watch(() => props.currentTimestamp, drawDetail)
-onBeforeUnmount(() => { resizeObserver?.disconnect(); loadToken += 1 })
+watch(() => props.conditionId, load, { immediate: true })
+watch([tick, data, calcium], draw, { flush: 'post' })
+onBeforeUnmount(() => { token++; observer?.disconnect() })
 </script>
 
 <template>
-  <div class="eeg-figure">
-    <div v-if="loadState === 'loading'" class="eeg-state">
-      <span class="eeg-spinner" />正在读取原始 EEG/EMG 记录（1000 Hz · 约 15 MB）…
+  <div class="signals">
+    <canvas ref="canvas" aria-label="同步钙活动、脑电、肌电与 Activ 波形" />
+    <div class="signal-note">
+      <span v-if="error" role="alert">{{ error }} <button @click="load">重试</button></span>
+      <span v-else-if="!data">正在读取脑电和肌电记录…</span>
+      <span v-else-if="tick">蓝色区间对应采样 [{{ tick.eegSampleStart }}, {{ tick.eegSampleEnd }})</span>
     </div>
-    <div v-else-if="loadState === 'error'" class="eeg-state is-error">
-      <strong>生理信号加载失败</strong><span>{{ errorMessage }}</span>
-    </div>
-    <template v-else-if="data">
-      <div class="signal-guide">
-        <strong>三条信号放在同一时间窗口内对照</strong>
-        <span>蓝色、紫色代表脑电活动，橙色代表肌肉活动；中间竖线是当前播放时刻。</span>
-      </div>
-      <div class="eeg-detail">
-        <canvas ref="detailCanvas" />
-      </div>
-      <div class="eeg-foot">
-        <span>读图提示：波动越明显，表示该时刻脑活动或身体活动变化越强。</span>
-        <span class="mono">{{ formatTimestamp(currentTimestamp) }}</span>
-      </div>
-    </template>
   </div>
 </template>
 
 <style scoped>
-.eeg-figure { display: grid; gap: 10px; }
-.eeg-state { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 220px; color: var(--text-faint); font-size: 14.5px; }
-.eeg-state.is-error { flex-direction: column; gap: 6px; color: var(--danger); }
-.eeg-spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--brand-soft); border-top-color: var(--brand); animation: eeg-spin .8s linear infinite; }
-@keyframes eeg-spin { to { transform: rotate(360deg); } }
-.signal-guide{display:grid;gap:3px;padding:9px 11px;border-radius:8px;background:var(--surface);border:1px solid var(--border)}.signal-guide strong{color:var(--text-strong);font-size:12px}.signal-guide span{color:var(--text-faint);font-size:11px;line-height:1.5}
-.eeg-detail { position: relative; }
-.eeg-detail canvas { width: 100%; height: 270px; display: block; background: var(--bg-subtle); border-radius: 8px; }
-.eeg-foot { display: flex; justify-content: space-between; gap: 12px; color: var(--text-faint); font-size: 13px; }
+.signals { display:grid; grid-template-rows:minmax(0,1fr) auto; min-height:216px; height:100%; background:white; }
+.signals canvas { display:block; width:100%; height:100%; min-height:0; }
+.signal-note { font-size:12px; color:#536888; text-align:center; padding:4px 0; }
+.signal-note [role=alert] { color:#ad3442; }
 </style>

@@ -5,8 +5,6 @@ import PhysiologicalSignalFigure from '@/components/panel/PhysiologicalSignalFig
 import PCAManifoldFigure from '@/components/panel/PCAManifoldFigure.vue'
 import ConnectivityMatrixFigure from '@/components/panel/ConnectivityMatrixFigure.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { visualizationApi, type VisualizationDataset } from '@/services/api/visualizationApi'
-import { formatTimestamp } from '@/utils/time'
 import { withBehaviorZh, withSleepZh } from '@/utils/behaviorLabels'
 
 const store = useWorkspaceStore()
@@ -78,7 +76,7 @@ const FIGURES = [
   { id: 'timeline', num: '01', label: '全程活动地图', short: '行为、睡眠与神经活动是否同步',
     question: '这张图看什么？', description: '把整段实验压缩到一张图中：上方是行为与睡眠状态，下方是全部神经元的活动强弱。竖线表示当前播放位置。' },
   { id: 'eeg', num: '02', label: '睡眠与肌肉信号', short: '脑电与肌电如何随当前时刻变化',
-    question: '这张图看什么？', description: '蓝色和紫色是两路脑电，橙色是肌肉活动。波动明显通常表示脑活动或身体活动发生变化，三条信号已合并在同一张图中便于对照。' },
+    question: '这张图看什么？', description: '蓝色和紫色是两路脑电，橙色是肌电，绿色是 Activ 活动记录。阴影标出当前采样区间。' },
   { id: 'pca', num: '03', label: '神经活动分布', short: '相似活动模式会聚在一起',
     question: '这张图看什么？', description: '每个点代表一个时刻的整体神经活动。点越靠近，说明活动模式越相似；不同颜色形成分区，说明不同状态可能对应不同神经模式。' },
   { id: 'matrix', num: '04', label: '神经协同关系', short: '哪些神经元经常同步变化',
@@ -90,24 +88,12 @@ const activeFigureLabel = computed(() => FIGURES.find(fig => fig.id === activeFi
 const activeFigureMeta = computed(() => FIGURES.find(fig => fig.id === activeFigure.value) ?? FIGURES[0])
 
 const conditionId = computed(() => store.selectedExperiment?.condition ?? '')
-const dataset = ref<VisualizationDataset | null>(null)
-const loadState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
-
-async function loadFigures() {
-  if (!conditionId.value || view.value !== 'figures') return
-  loadState.value = 'loading'
-  try {
-    dataset.value = await visualizationApi.loadCondition(conditionId.value)
-    loadState.value = 'ready'
-  } catch {
-    loadState.value = 'error'
-  }
-}
-watch([conditionId, view], () => { dataset.value = null; void loadFigures() }, { immediate: true })
+const dataset = computed(() => store.dataset)
 watch(view, value => emit('figureModeChange', value === 'figures'), { immediate: true })
 
 const figureFrames = computed(() => dataset.value?.frames ?? [])
 function seek(timestamp: number) {
+  store.setPlaying(false)
   store.setTimestamp(timestamp)
 }
 function locateIn3D(neuronId: string) {
@@ -129,15 +115,15 @@ function locateIn3D(neuronId: string) {
     <template v-if="store.hasImportedData">
       <template v-if="view === 'readings'">
         <div class="state-card">
-          <div><span>当前行为状态</span><strong>{{ behaviorText }}</strong></div>
+          <div><span>统一标签</span><strong>{{ behaviorText }}</strong></div>
           <i />
           <div><span>睡眠阶段</span><strong>{{ sleepText }}</strong></div>
-          <time class="mono">{{ formatTimestamp(store.currentTimestamp) }}</time>
+
         </div>
 
         <section class="ai-card" :class="`is-${store.moduleJobStatus}`">
           <header class="ai-card__head">
-            <div><span class="kicker">模型解释</span><strong>{{ aiCardTitle }}</strong></div>
+            <div><span class="kicker">{{ store.selectedExperiment?.dataNature === 'synthetic_demo' ? '预计算演示' : '模型解释' }}</span><strong>{{ aiCardTitle }}</strong></div>
             <span v-if="store.moduleJobStatus === 'ready' && store.currentModuleEvidence?.moduleId" class="ai-card__method mono">预计算归因</span>
           </header>
 
@@ -156,7 +142,7 @@ function locateIn3D(neuronId: string) {
           </div>
           <template v-else-if="store.moduleJobStatus === 'ready' && store.currentDecoderModule">
             <div class="ai-card__row">
-              <span>最终行为</span><b>{{ aiFinalText }}</b>
+              <span>统一标签</span><b>{{ aiFinalText }}</b>
             </div>
             <div class="ai-card__row">
               <span>神经模型预测</span><b>{{ aiPredictedText }}<em v-if="aiConfidence" class="mono">置信度 {{ aiConfidence }}</em></b>
@@ -206,10 +192,8 @@ function locateIn3D(neuronId: string) {
           <small>操作提示：{{ activeFigure === 'matrix' ? '移动鼠标查看数值，点击小格可定位神经元。' : activeFigure === 'pca' ? '点击圆点可跳转到对应时刻。' : activeFigure === 'timeline' ? '点击图中任意位置可跳转实验时间。' : '信号会跟随底部时间轴同步更新。' }}</small>
         </div>
         <div class="fig-body">
-          <div v-if="loadState === 'loading'" class="fig-state"><span class="fig-spinner" />正在加载图表数据…</div>
-          <div v-else-if="loadState === 'error'" class="fig-state is-error">图表数据加载失败<button @click="loadFigures">重试</button></div>
-          <template v-else-if="dataset">
-            <SynchronizedTimelineFigure v-show="activeFigure === 'timeline'" :frames="figureFrames" :current-timestamp="store.currentTimestamp" @seek="seek" />
+          <template v-if="dataset">
+            <SynchronizedTimelineFigure :norm="dataset?.norm ?? {}" v-show="activeFigure === 'timeline'" :frames="figureFrames" :current-timestamp="store.currentTimestamp" @seek="seek" />
             <PhysiologicalSignalFigure v-show="activeFigure === 'eeg'" :condition-id="conditionId" :frames="figureFrames" :current-timestamp="store.currentTimestamp" />
             <PCAManifoldFigure v-show="activeFigure === 'pca'" :frames="figureFrames" :active="activeFigure === 'pca'" @seek="seek" />
             <ConnectivityMatrixFigure v-show="activeFigure === 'matrix'" :frames="figureFrames" :active="activeFigure === 'matrix'" @select-neuron="locateIn3D" />
@@ -226,10 +210,11 @@ function locateIn3D(neuronId: string) {
 .dashboard{flex:1;min-height:0;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:14px;box-shadow:var(--shadow-sm)}
 .dash-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:12px}.dash-head>div:first-child{display:grid;gap:2px}.kicker,.section-title span{font-size: 11px;letter-spacing:1.2px;color:var(--brand-text);font-weight:800}.dash-head strong{font-size: 14.5px;color:var(--text-strong)}
 .view-switch{display:flex;gap:2px;padding:2px;background:var(--bg-subtle);border-radius:7px;flex:0 0 auto}.view-switch button{border:0;background:transparent;color:var(--text-faint);font-size: 12px;padding:4px 9px;border-radius:5px;transition:all var(--dur)}.view-switch button.active{background:var(--surface);color:var(--brand-text);font-weight:700;box-shadow:var(--shadow-sm)}
-.state-card{display:grid;grid-template-columns:1fr 1px 1fr auto;align-items:center;gap:10px;padding:11px;background:linear-gradient(135deg,var(--brand-soft),rgba(139,124,246,.08));border:1px solid var(--brand-line);border-radius:9px}.state-card>div{display:grid}.state-card span{font-size: 9.5px;color:var(--text-faint)}.state-card strong{font-size: 15.5px;color:var(--text-strong);text-transform:capitalize}.state-card>i{width:1px;height:25px;background:var(--border-strong)}.state-card time{font-size: 11px;color:var(--brand-text)}
+.state-card{display:grid;grid-template-columns:1.5fr 1px 1fr;align-items:center;gap:10px;padding:11px;background:linear-gradient(135deg,var(--brand-soft),rgba(139,124,246,.08));border:1px solid var(--brand-line);border-radius:9px}.state-card>div{display:grid}.state-card span{font-size: 9.5px;color:var(--text-faint)}.state-card strong{font-size: 15.5px;color:var(--text-strong);text-transform:capitalize}.state-card>i{width:1px;height:25px;background:var(--border-strong)}.state-card time{font-size: 11px;color:var(--brand-text)}
 /* AI 神经解码证据卡片 */
 .ai-card{margin-top:10px;padding:11px;border:1px solid var(--border);border-left:3px solid var(--tag-purple);border-radius:9px;background:var(--surface);box-shadow:var(--shadow-sm)}
 .ai-card__head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.ai-card__head>div{display:grid;gap:3px}
 .ai-card__head strong{font-size: 13px;color:var(--text-strong)}
 .ai-card__method{font-size: 9px;color:var(--text-faint);border:1px solid var(--border);border-radius:10px;padding:2px 6px}
 .ai-card__state{display:flex;align-items:center;gap:8px;min-height:44px;color:var(--text-faint);font-size: 12px}

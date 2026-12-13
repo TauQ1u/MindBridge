@@ -1,6 +1,6 @@
-import type { ProcessingRun, ProcessingStage } from '@/types/models'
+import type { Experiment, ProcessingRun, ProcessingStage } from '@/types/models'
 import { apiBase, apiFetch } from '@/services/api/http'
-import { isStaticDemoMode } from '@/services/api/staticDemo'
+import { fetchStaticJson, isStaticDemoMode } from '@/services/api/staticDemo'
 
 /*
  * 统一处理任务 API。
@@ -23,6 +23,7 @@ interface RawRun {
   status: ProcessingRun['status']
   progress: number
   stage: { id: string; label: string; index: number; total: number } | null
+  stages?: ProcessingStage[]
   resultVersion?: string
   nextAction?: string | null
 }
@@ -34,7 +35,7 @@ function normalizeRun(raw: RawRun): ProcessingRun {
     const order = index + 1
     if (order < stageIndex || raw.status === 'ready') return { ...stage, status: 'completed', progress: 100 }
     if (order > stageIndex) return { ...stage, status: 'pending', progress: 0 }
-    return { ...stage, status: 'running', progress: Math.min(99, raw.progress) }
+    return { ...stage, status: raw.status === 'failed' ? 'failed' : 'running', progress: Math.min(99, raw.progress) }
   })
   return {
     runId: raw.runId,
@@ -42,7 +43,7 @@ function normalizeRun(raw: RawRun): ProcessingRun {
     status: raw.status,
     progress: raw.progress,
     stage: raw.stage,
-    stages,
+    stages: raw.stages ?? stages,
     resultVersion: raw.resultVersion,
     nextAction: raw.nextAction ?? null,
   }
@@ -79,19 +80,19 @@ export interface ProcessingApi {
 
 export const processingApi: ProcessingApi = {
   async createRun(experimentId) {
-    if (isStaticDemoMode) return normalizeRun({
-      runId: `DEMO-${Date.now()}`,
-      experimentId,
-      status: 'ready',
-      progress: 100,
-      stage: null,
-      resultVersion: 'demo-v1',
-      nextAction: 'review',
-    })
+    if (isStaticDemoMode) {
+      const experiments = await fetchStaticJson<Experiment[]>('experiments.json')
+      const experiment = experiments.find(item => item.experimentId === experimentId)
+      if (!experiment?.packages.review || !experiment.packages.visualization) throw new Error('该实验尚未提供复核或可视化数据')
+      return normalizeRun({
+        runId: `DEMO-${experimentId}`, experimentId, status: 'ready', progress: 100,
+        stage: null, resultVersion: experiment.resultVersion, nextAction: 'review',
+      })
+    }
     return normalizeRun(await postJson<RawRun>(`${apiBase}/experiments/${encodeURIComponent(experimentId)}/runs`))
   },
   async getRun(runId) {
-    if (isStaticDemoMode) return normalizeRun({ runId, experimentId: '', status: 'ready', progress: 100, stage: null, resultVersion: 'demo-v1' })
+    if (isStaticDemoMode) return processingApi.createRun(runId.replace(/^DEMO-/, ''))
     return normalizeRun(await getJson<RawRun>(`${apiBase}/runs/${encodeURIComponent(runId)}`))
   },
 }

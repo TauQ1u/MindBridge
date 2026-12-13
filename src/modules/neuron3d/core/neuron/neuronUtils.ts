@@ -13,8 +13,18 @@ import Papa from 'papaparse'
  * - 标签：final_label_timeline.csv（behavior / sleep_stage）。
  */
 
+export interface ClockTick {
+  frameId: number
+  timestamp: number
+  videoFrameStart: number
+  eegSampleStart: number
+  eegSampleEnd: number
+  seamBefore: boolean
+}
+
 export interface NeuronFrame {
   stamp: string
+  clock?: ClockTick
   behavior: string
   /** 睡眠阶段：W / NREM / REM / MA（无标签数据时为空串） */
   sleepStage: string
@@ -51,6 +61,15 @@ export interface NeuronPosition {
 }
 
 export const MISSING_ACTIVITY_COLOR = '#b5b7bb'
+export function moduleColor(id: number) {
+  return id < 0 ? MISSING_ACTIVITY_COLOR : ['#53c6ff', '#ffb85e', '#b69aff', '#69dbc3', '#ff8aab'][id % 5]
+}
+
+export function normalizedActivity(value: number | null | undefined, range?: { p05: number; p95: number }) {
+  if (value == null || !Number.isFinite(value) || !range || !(range.p95 > range.p05)) return null
+  return clamp((value - range.p05) / (range.p95 - range.p05), 0, 1)
+}
+
 export const DISPLAY_SIZE = 7.2
 
 /*
@@ -530,14 +549,14 @@ export interface RoiTransform {
   xCenter: number
   yCenter: number
   zCenter: number
-  /** 平面（x/y）比例尺：ROI 归一化坐标 → 场景坐标 */
+  /** 平面（x/y）比例尺：ROI 原始坐标 → 场景坐标 */
   scale: number
   /** 功能纵深（z）比例尺：跨度固定为平面跨度的 DEPTH_SPAN_RATIO 倍 */
   zScale: number
 }
 
 /*
- * ROI 归一化坐标 → 主场景三维坐标的变换参数。
+ * ROI 原始坐标 → 主场景三维坐标的变换参数。
  * 由全部导入位置共同决定（x/y/z 各自居中，x/y 等比
  * 缩放到 DISPLAY_SIZE 跨度，z 按 DEPTH_SPAN_RATIO
  * 压缩），BrainLocator 复用同一变换的 x/y 部分，
@@ -550,9 +569,9 @@ export function createRoiTransform(
     return null
   }
 
-  const xs = imported.map((item) => item.xNorm)
-  const ys = imported.map((item) => item.yNorm)
-  const zs = imported.map((item) => item.zNorm)
+  const xs = imported.map((item) => item.x)
+  const ys = imported.map((item) => item.y)
+  const zs = imported.map((item) => item.zAnatomical ? item.z : item.zNorm)
 
   const xMin = Math.min(...xs)
   const xMax = Math.max(...xs)
@@ -574,15 +593,15 @@ export function createRoiTransform(
     yCenter: (yMin + yMax) / 2,
     zCenter: (zMin + zMax) / 2,
     scale: DISPLAY_SIZE / maxRange,
-    zScale: (DISPLAY_SIZE * DEPTH_SPAN_RATIO) / zRange,
+    zScale: imported.every(item => item.zAnatomical) ? DISPLAY_SIZE / maxRange : (DISPLAY_SIZE * DEPTH_SPAN_RATIO) / zRange,
   }
 }
 
 /*
- * 唯一坐标映射：ROI 归一化坐标 → 主场景三维坐标。
+ * 唯一坐标映射：ROI 原始坐标 → 主场景三维坐标。
  *
  * 空间位置数据包含三个方向：
- * - x / y：真实 ROI 中心坐标（x_norm / y_norm）；
+ * - x / y：真实 ROI 中心坐标（x / y）；
  * - z：功能纵深（z_norm，谱嵌入坐标，非解剖深度）。
  * y 轴翻转：ROI 像素坐标 y 向下，场景坐标 y 向上。
  * 位置一旦确定不再改变。
@@ -592,9 +611,9 @@ export function roiToScene(
   transform: RoiTransform,
 ): THREE.Vector3 {
   return new THREE.Vector3(
-    (position.xNorm - transform.xCenter) * transform.scale,
-    (transform.yCenter - position.yNorm) * transform.scale,
-    (position.zNorm - transform.zCenter) * transform.zScale,
+    (position.x - transform.xCenter) * transform.scale,
+    (transform.yCenter - position.y) * transform.scale,
+    ((position.zAnatomical ? position.z : position.zNorm) - transform.zCenter) * transform.zScale,
   )
 }
 
@@ -609,24 +628,12 @@ export function createPositionMap(
         Boolean(position),
     )
 
-  const fallback = createFallbackPositions(ids)
+  const positions = new Map<string, THREE.Vector3>()
   const transform = createRoiTransform(imported)
-
-  if (!transform) {
-    return fallback
+  if (transform) {
+    imported.forEach(position => positions.set(position.neuronName, roiToScene(position, transform)))
   }
-
-  ids.forEach((id) => {
-    const position = importedPositions.get(id)
-
-    if (!position) {
-      return
-    }
-
-    fallback.set(id, roiToScene(position, transform))
-  })
-
-  return fallback
+  return positions
 }
 
 export function calculateNodeRadius(
@@ -834,7 +841,7 @@ export function parseCalciumCsv(text: string): NeuronFrame[] {
   return frames
 }
 
-export interface LabelTick {
+export interface LabelTick extends ClockTick {
   behavior: string
   sleepStage: string
   seamBefore: boolean
@@ -874,6 +881,11 @@ export function parseLabelTimelineCsv(
   }
 
   return result.data.map((row) => ({
+    frameId: Number(row.frame),
+    timestamp: Number(row.time_seconds),
+    videoFrameStart: Number(row.video_frame_start),
+    eegSampleStart: Number(row.eeg_sample_start),
+    eegSampleEnd: Number(row.eeg_sample_end),
     behavior: String(row.behavior ?? '').trim(),
     sleepStage: String(row.sleep_stage ?? '').trim(),
     seamBefore:
@@ -890,9 +902,16 @@ export function mergeLabelsIntoFrames(
   frames: NeuronFrame[],
   labels: LabelTick[],
 ) {
-  const count = Math.min(frames.length, labels.length)
-
-  for (let index = 0; index < count; index += 1) {
+  if (frames.length !== labels.length) throw new Error('钙活动与主时钟帧数不一致')
+  for (const [index, tick] of labels.entries()) {
+    if (tick.frameId !== index || !Number.isFinite(tick.timestamp) ||
+        (index > 0 && tick.timestamp <= labels[index - 1].timestamp) ||
+        ![tick.videoFrameStart, tick.eegSampleStart, tick.eegSampleEnd].every(v => Number.isInteger(v) && v >= 0) ||
+        tick.eegSampleEnd <= tick.eegSampleStart) {
+      throw new Error(`第 ${index} 帧的主时钟映射无效`)
+    }
+    frames[index].stamp = String(tick.timestamp)
+    frames[index].clock = tick
     frames[index].behavior = labels[index].behavior
     frames[index].sleepStage = labels[index].sleepStage
     frames[index].seamBefore = labels[index].seamBefore
@@ -987,8 +1006,7 @@ export function parsePositionCsv(
     'neuron_name',
     'x',
     'y',
-    'x_norm',
-    'y_norm',
+
   ]
 
   const missingFields = requiredFields.filter(
@@ -1006,8 +1024,7 @@ export function parsePositionCsv(
    * （功能纵深与功能模块）；旧版纯 2D 位置表缺列时
    * 回退为 z=0、moduleId=-1，保持兼容。
    */
-  const hasZ =
-    fields.includes('z') && fields.includes('z_norm')
+  const hasZ = fields.includes('z')
 
   const positions = new Map<
     string,
@@ -1023,10 +1040,10 @@ export function parsePositionCsv(
 
     const x = Number(row.x)
     const y = Number(row.y)
-    const xNorm = Number(row.x_norm)
-    const yNorm = Number(row.y_norm)
+    const xNorm = Number(row.x_norm ?? x)
+    const yNorm = Number(row.y_norm ?? y)
     const z = hasZ ? Number(row.z) : 0
-    const zNorm = hasZ ? Number(row.z_norm) : 0
+    const zNorm = hasZ ? Number(row.z_norm ?? z) : 0
 
     if (!/^n\d+$/.test(neuronName)) {
       throw new Error(
@@ -1047,7 +1064,7 @@ export function parsePositionCsv(
       )
     }
 
-    const rawModule = Number(row.module_id)
+    const rawModule = row.module_id == null ? -1 : Number(row.module_id)
 
     positions.set(neuronName, {
       neuronId: String(row.neuron_id ?? '').trim(),
@@ -1061,8 +1078,8 @@ export function parsePositionCsv(
       moduleId: Number.isInteger(rawModule)
         ? rawModule
         : -1,
-      zAnatomical:
-        String(row.z_anatomical ?? '')
+      zAnatomical: hasZ &&
+        String(row.z_anatomical ?? 'true')
           .trim()
           .toLowerCase() === 'true',
       snr: Number(row.snr) || 0,
@@ -1075,6 +1092,7 @@ export function parsePositionCsv(
 
 export function parseDynamicEdgeCsv(
   text: string,
+  ticks: ClockTick[] = [],
 ): EdgeFrames {
   const result = Papa.parse<Record<string, unknown>>(
     text,
@@ -1108,6 +1126,7 @@ export function parseDynamicEdgeCsv(
     )
   }
 
+  const seams = ticks.filter(tick => tick.seamBefore).map(tick => tick.frameId)
   const edgeFrames: EdgeFrames = []
   const keysByFrame: Array<Set<string>> = []
 
@@ -1151,21 +1170,21 @@ export function parseDynamicEdgeCsv(
       return
     }
 
-    const key = `${source}->${target}`
+    const start = Number(row.window_start_frame)
+    const end = Number(row.window_end_frame)
+    if (seams.some(seam => start < seam && seam <= end)) return
 
+    const key = [source, target].sort().join(':')
+    const strength = String(row.correlation ?? '').trim() || String(row.weight ?? '').trim()
+    if (!strength || !Number.isFinite(Number(strength))) return
+    const weight = Math.abs(Number(strength))
+    if (weight > 1) return
     if (keysByFrame[frameIndex].has(key)) {
+      const prior = edgeFrames[frameIndex].find(edge =>
+        [edge.source, edge.target].sort().join(':') === key)
+      if (prior && weight > prior.weight) prior.weight = weight
       return
     }
-
-    /*
-     * weight = |correlation|，表示连接强弱，
-     * 渲染时映射为连线不透明度（越靠近 1 越不透明）。
-     */
-    const rawWeight = Number(row.weight)
-
-    const weight = Number.isFinite(rawWeight)
-      ? clamp(rawWeight, 0, 1)
-      : 1
 
     keysByFrame[frameIndex].add(key)
     edgeFrames[frameIndex].push({
@@ -1175,13 +1194,9 @@ export function parseDynamicEdgeCsv(
     })
   })
 
-  if (
-    edgeFrames.every(
-      (frameEdges) => !frameEdges || frameEdges.length === 0,
-    )
-  ) {
-    throw new Error('连接数据中没有有效连接。')
-  }
-
+  edgeFrames.forEach(edges => {
+    edges.sort((a, b) => b.weight - a.weight)
+    if (edges.length > 30) edges.length = 30
+  })
   return edgeFrames
 }

@@ -8,10 +8,15 @@ import {
   type NeuronFrame,
   type NeuronPosition,
 } from '@neuron3d/neuron/neuronUtils'
-import { apiBase, apiFetch, apiUrl } from '@/services/api/http'
-import { fetchStaticJson, fetchStaticText, isStaticDemoMode } from '@/services/api/staticDemo'
+import type { Experiment } from '@/types/models'
+import { apiBase, apiFetch } from '@/services/api/http'
+import { fetchStaticJson, isStaticDemoMode } from '@/services/api/staticDemo'
+
+export type ActivityNorm = Record<string, { p05: number; p95: number }>
 
 export interface VisualizationDataset {
+  version: string
+  norm: ActivityNorm
   conditionId: string
   frames: NeuronFrame[]
   edgeFrames: EdgeFrames
@@ -36,7 +41,7 @@ export interface VisualizationDataSource {
 }
 
 async function readText(url: string, signal?: AbortSignal) {
-  const response = await apiFetch(apiUrl(url), { signal })
+  const response = await apiFetch(url, { signal })
   if (!response.ok) throw new Error(`数据请求失败 (${response.status}): ${url}`)
   const text = await response.text()
   if (text.trimStart().startsWith('<!doctype html')) throw new Error(`数据文件不存在: ${url}`)
@@ -55,41 +60,37 @@ export const staticVisualizationDataSource: VisualizationDataSource = {
     if (!/^[a-z0-9_-]+$/i.test(conditionId)) throw new Error('conditionId 格式无效')
     if (isStaticDemoMode) {
       const metadata = await fetchStaticJson<Record<string, unknown>>(`visualization_input/${conditionId}/metadata.json`)
-      return { experimentId: `MOUSE1-${conditionId}`, conditionId, version: 'demo-v1', labelVersion: 'labels-demo-v1', executionMode: 'static-demo', metadata, files: {} }
+      const experiments = await fetchStaticJson<Experiment[]>('experiments.json')
+      const item = experiments.find(entry => entry.condition === conditionId)
+      if (!item?.resultVersion || !item.labelVersion) throw new Error('缺少实验版本信息')
+      return { experimentId: item.experimentId, conditionId, version: item.resultVersion, labelVersion: item.labelVersion, executionMode: 'static-demo', metadata, files: {} }
     }
     return readJson<VisualizationBundle>(`${apiBase}/experiments/${encodeURIComponent(conditionId)}/visualization-bundle`)
   },
 
   async loadCondition(conditionId, signal) {
     if (!/^[a-z0-9_-]+$/i.test(conditionId)) throw new Error('conditionId 格式无效')
-    if (isStaticDemoMode) {
-      const [calcium, labels, edges, positions, metadata] = await Promise.all([
-        fetchStaticText(`visualization_input/${conditionId}/calcium.csv`),
-        fetchStaticText(`visualization_input/${conditionId}/final_label_timeline.csv`),
-        fetchStaticText(`visualization_input/${conditionId}/dynamic_edges.csv`),
-        fetchStaticText('visualization_input/neuron_positions.csv'),
-        fetchStaticJson<Record<string, unknown>>(`visualization_input/${conditionId}/metadata.json`),
-      ])
-      const frames = parseCalciumCsv(calcium)
-      mergeLabelsIntoFrames(frames, parseLabelTimelineCsv(labels))
-      return { conditionId, frames, edgeFrames: parseDynamicEdgeCsv(edges), positions: parsePositionCsv(positions), metadata }
-    }
-    /* 第一步：向后端确认结果版本与数据包可用性（切换 Provider 时本接口不变） */
     const bundle = await staticVisualizationDataSource.getBundle(conditionId)
     /* 第二步：按 artifact 接口拉取各文件，CSV 解析逻辑保持不变 */
-    const [calcium, labels, edges, positions] = await Promise.all([
+    const [calcium, labels, edges, positions, norm] = await Promise.all([
       readText(`/api/artifacts/${conditionId}.visualization.calcium`, signal),
       readText(`/api/artifacts/${conditionId}.visualization.final_label_timeline`, signal),
       readText(`/api/artifacts/${conditionId}.visualization.dynamic_edges`, signal),
       readText('/api/artifacts/shared.neuron_positions', signal),
+      readJson<{ per_neuron: ActivityNorm }>('/api/artifacts/shared.activity_norm'),
     ])
     const frames = parseCalciumCsv(calcium)
-    mergeLabelsIntoFrames(frames, parseLabelTimelineCsv(labels))
+    const ticks = parseLabelTimelineCsv(labels)
+    mergeLabelsIntoFrames(frames, ticks)
+    const coordinates = parsePositionCsv(positions)
+    if (!coordinates.size || !norm.per_neuron) throw new Error('缺少神经元位置或归一化参数')
     return {
       conditionId,
       frames,
-      edgeFrames: parseDynamicEdgeCsv(edges),
-      positions: parsePositionCsv(positions),
+      version: bundle.version,
+      norm: norm.per_neuron,
+      edgeFrames: parseDynamicEdgeCsv(edges, ticks),
+      positions: coordinates,
       metadata: bundle.metadata,
     }
   },

@@ -19,7 +19,7 @@ export const useAnalysisStore = defineStore('analysis', () => {
     const available = experiments.map(item => item.condition)
     if (!selectedConditionIds.value.length) selectedConditionIds.value = available
     else selectedConditionIds.value = selectedConditionIds.value.filter(id => available.includes(id))
-    if (!selectedConditionIds.value.length && available.length) selectedConditionIds.value = [available[0]]
+    if (selectedConditionIds.value.length < 2) selectedConditionIds.value = available
     if (!referenceConditionId.value || !selectedConditionIds.value.includes(referenceConditionId.value)) {
       referenceConditionId.value = selectedConditionIds.value[0] || ''
     }
@@ -53,6 +53,13 @@ export const useAnalysisStore = defineStore('analysis', () => {
     }
   }
 
+  function changePair(side: 'left' | 'right', value: string) {
+    const other = side === 'left' ? 'right' : 'left'
+    if (selectedPair.value[other] === value) selectedPair.value[other] = selectedPair.value[side]
+    selectedPair.value[side] = value
+    referenceConditionId.value = selectedPair.value.left
+  }
+
   function addEvidence(id: string) {
     if (!reportEvidence.value.includes(id)) reportEvidence.value.push(id)
   }
@@ -65,6 +72,6 @@ export const useAnalysisStore = defineStore('analysis', () => {
 
   return {
     selectedConditionIds, referenceConditionId, selectedBehavior, selectedNeuronId,
-    selectedPair, activeTab, reportEvidence, mode, initialize, toggleCondition, addEvidence, toggleEvidence,
+    changePair, selectedPair, activeTab, reportEvidence, mode, initialize, toggleCondition, addEvidence, toggleEvidence,
   }
 })

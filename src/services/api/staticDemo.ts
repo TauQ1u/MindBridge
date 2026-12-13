@@ -1,4 +1,4 @@
-export const isStaticDemoMode = !import.meta.env.VITE_API_BASE_URL
+export const isStaticDemoMode = import.meta.env.MODE === 'pages' && !/^https?:/.test(import.meta.env.VITE_API_BASE_URL || '')
 
 const base = import.meta.env.BASE_URL
 
@@ -25,6 +25,7 @@ export function staticArtifactUrl(artifactId: string) {
     'model_output.neuron_module_profiles': `model_output/${condition}/neuron_module_profiles.csv`,
     'model_output.module_frame_evidence': `model_output/${condition}/module_frame_evidence.json`,
   }
+  if (scope === 'shared' && name === 'activity_norm') return staticDataUrl('visualization_input/activity_norm.json')
   if (scope === 'shared' && name === 'neuron_positions') return staticDataUrl('visualization_input/neuron_positions.csv')
   const mapped = legacy[name]
   return mapped ? staticDataUrl(mapped) : staticDataUrl('missing')
@@ -47,10 +48,11 @@ export function readDemoState<T>(key: string, fallback: T): T {
     const value = sessionStorage.getItem(`mindbridge.demo.${key}`)
     return value ? JSON.parse(value) as T : fallback
   } catch {
-    return fallback
+    throw new Error('无法读取浏览器中的复核状态，请检查会话存储')
   }
 }
 
 export function writeDemoState<T>(key: string, value: T) {
-  try { sessionStorage.setItem(`mindbridge.demo.${key}`, JSON.stringify(value)) } catch { /* ignore private browsing restrictions */ }
+  try { sessionStorage.setItem(`mindbridge.demo.${key}`, JSON.stringify(value)) }
+  catch { throw new Error('浏览器无法保存复核记录，请检查会话存储权限后重试') }
 }

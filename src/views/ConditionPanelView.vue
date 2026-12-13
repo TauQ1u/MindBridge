@@ -7,7 +7,9 @@ import PhysiologicalSignalFigure from '@/components/panel/PhysiologicalSignalFig
 import PCAManifoldFigure from '@/components/panel/PCAManifoldFigure.vue'
 import ConnectivityMatrixFigure from '@/components/panel/ConnectivityMatrixFigure.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { visualizationApi, type VisualizationDataset } from '@/services/api/visualizationApi'
+import { type VisualizationDataset } from '@/services/api/visualizationApi'
+import { labelStats } from '@/utils/review'
+import { withBehaviorZh } from '@/utils/behaviorLabels'
 import { formatTimestamp } from '@/utils/time'
 
 /*
@@ -38,11 +40,12 @@ const errorMessage = ref('')
 
 const experiment = computed(() => store.experiments.find((item) => item.condition === conditionId.value) ?? null)
 const frames = computed(() => dataset.value?.frames ?? [])
-const duration = computed(() => frames.value.length > 0 ? Number(frames.value[frames.value.length - 1].stamp) : 0)
+const duration = computed(() => store.duration)
+const stats = computed(() => labelStats(store.timeline, frames.value))
 const neuronCount = computed(() => dataset.value?.positions.size ?? 0)
 const samplingHz = computed(() => {
   if (frames.value.length < 2 || duration.value <= 0) return 0
-  return (frames.value.length - 1) / duration.value
+  return Number(dataset.value?.metadata?.sampling_rate_hz) || frames.value.length / duration.value
 })
 
 async function load() {
@@ -51,10 +54,12 @@ async function load() {
   errorMessage.value = ''
   try {
     if (!store.experiments.length) await store.loadExperiments()
-    if (experiment.value && store.selectedExperiment?.condition !== conditionId.value) {
+    if (!experiment.value?.imported) throw new Error('请先完成该实验的复核和定稿')
+    if (store.selectedExperiment?.condition !== conditionId.value || !store.hasImportedData) {
       await store.switchCondition(experiment.value)
     }
-    dataset.value = await visualizationApi.loadCondition(conditionId.value)
+    if (!store.dataset) throw new Error(store.workspaceError || '实验数据不可用')
+    dataset.value = store.dataset
     loadState.value = experiment.value ? 'ready' : 'missing'
   } catch (error) {
     loadState.value = 'error'
@@ -63,6 +68,7 @@ async function load() {
 }
 
 function seek(timestamp: number) {
+  store.setPlaying(false)
   store.setTimestamp(timestamp)
 }
 
@@ -117,7 +123,15 @@ watch(conditionId, load)
       <template v-else>
         <section v-show="activeTab === 'timeline'" class="figure-wrap">
           <h2>多模态同步时间轴</h2>
-          <SynchronizedTimelineFigure :frames="frames" :current-timestamp="store.currentTimestamp" @seek="seek" />
+          <SynchronizedTimelineFigure :norm="dataset?.norm ?? {}" :frames="frames" :current-timestamp="store.currentTimestamp" @seek="seek" />
+          <table class="stats">
+            <caption>按定稿标签汇总</caption>
+            <thead><tr><th>统一标签</th><th>时长（秒）</th><th>有效时长占比</th><th>平均 ΔF/F</th></tr></thead>
+            <tbody><tr v-for="row in stats" :key="row.label">
+              <td>{{ withBehaviorZh(row.label) }}</td><td>{{ row.seconds.toFixed(3) }}</td>
+              <td>{{ (row.fraction * 100).toFixed(2) }}%</td><td>{{ row.mean?.toFixed(4) ?? '—' }}</td>
+            </tr></tbody>
+          </table>
         </section>
         <section v-show="activeTab === 'eeg'" class="figure-wrap">
           <h2>EEG / EMG 生理信号</h2>
@@ -137,6 +151,11 @@ watch(conditionId, load)
 </template>
 
 <style scoped>
+.stats { width:100%; font-size:14px; text-align:right; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+.stats caption { font-size:16px; font-weight:bold; padding:12px 0; }
+.stats caption,.stats :is(th,td):first-child { text-align:left; }
+.stats :is(th,td) { padding:6px; border-bottom:1px solid var(--border); }
+
 .panel-page { max-width: var(--layout-max); margin: 0 auto; padding: 20px 28px 40px; min-height: calc(100vh - var(--topbar-h)); display: flex; flex-direction: column; gap: 14px; }
 .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
 .panel-head__info { display: grid; gap: 7px; }
@@ -150,7 +169,7 @@ watch(conditionId, load)
 .panel-head__actions .primary { border: 0; background: var(--brand); color: #fff; box-shadow: 0 4px 12px rgba(47,126,247,.24); }
 .panel-head__actions .primary:hover:not(:disabled) { background: var(--brand-strong); }
 .panel-head__actions .primary:disabled { opacity: .4; cursor: not-allowed; box-shadow: none; }
-.panel-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
+.panel-tabs { overflow-x:auto; display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
 .panel-tabs button { padding: 10px 16px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--text-muted); font-size: 15.5px; white-space: nowrap; }
 .panel-tabs button:hover { color: var(--text-strong); }
 .panel-tabs button.active { color: var(--brand-text); border-bottom-color: var(--brand); font-weight: 600; }
@@ -162,4 +181,11 @@ watch(conditionId, load)
 @keyframes panel-rot { to { transform: rotate(360deg); } }
 .figure-wrap { display: grid; gap: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 18px; box-shadow: var(--shadow-sm); }
 .figure-wrap h2 { font-size: 18px; color: var(--text-strong); }
+@media(max-width:760px) {
+  .panel-page { padding:12px; }
+  .panel-head,.panel-head__actions,.panel-head__meta { flex-wrap:wrap; }
+  .panel-body,.figure-wrap { min-width:0; overflow:auto; }
+  .figure-wrap { padding:10px; grid-template-columns:minmax(0,1fr); }
+  .stats { font-size:12px; }
+}
 </style>

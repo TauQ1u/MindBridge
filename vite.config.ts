@@ -16,6 +16,10 @@ export default defineConfig({
       '@neuron3d': fileURLToPath(new URL('./src/modules/neuron3d/core', import.meta.url)),
     },
   },
+  // 静态预览直接读取 dist/data，开发服务器才代理旧的数据路径。
+  preview: {
+    proxy: { '/api': 'http://127.0.0.1:3001' },
+  },
   server: {
     port: 5173,
     host: '0.0.0.0',

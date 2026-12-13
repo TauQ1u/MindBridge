@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import AppButton from '@/components/ui/AppButton.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ExperimentSelectionModal from '@/components/workspace/ExperimentSelectionModal.vue'
+import { experimentApi } from '@/services/api/experimentApi'
 import { useWorkspaceStore } from '@/stores/workspace'
 
 const store = useWorkspaceStore()
@@ -17,24 +18,26 @@ type NodeState = 'waiting' | 'running' | 'completed' | 'failed'
 interface Row { id: string; label: string; detail?: string; state: NodeState }
 interface Stage { id: string; index: string; title: string; desc: string; rows: Row[]; action?: 'review' }
 
-/** 后端固定处理管线阶段顺序（与 processingApi 的 RUN_PIPELINE 对应） */
-const STAGE_ORDER: Record<string, number> = {
-  video: 1,
-  decode: 2,
-  'review-package': 3,
-  visualization: 4,
+function stateOf(id: string): NodeState {
+  const status = run.value?.stages.find(s => s.id === id || (id === 'review-package' && s.id === 'review'))?.status
+  return !status || status === 'pending' ? 'waiting' : status
 }
 
-/** 行状态由 Store 中的后端任务状态推导，页面不再自行模拟进度 */
-function stageState(stageId: string): NodeState {
-  const current = run.value
-  if (!current) return 'waiting'
-  const order = STAGE_ORDER[stageId] ?? 0
-  const reached = current.status === 'ready' ? Number.MAX_SAFE_INTEGER : (current.stage?.index ?? 0)
-  if (current.status === 'failed') return order < reached ? 'completed' : order === reached ? 'failed' : 'waiting'
-  return order < reached ? 'completed' : order === reached ? 'running' : 'waiting'
-}
-const stateOf = (id: string) => stageState(id)
+// 旧版任务没有独立的分期阶段，等复核包就绪后再校验其中的分期结果。
+const sleep = ref<NodeState>('waiting')
+watch(run, async (task, _, onCleanup) => {
+  let canceled = false
+  onCleanup(() => { canceled = true })
+  if (task?.stage?.id === 'sleep') { sleep.value = task.status === 'failed' ? 'failed' : 'running'; return }
+  if (task?.stages.some(s => s.id === 'sleep')) { sleep.value = stateOf('sleep'); return }
+  sleep.value = 'waiting'
+  if (task?.status !== 'ready' || !exp.value) return
+  sleep.value = 'running'
+  try {
+    const rows = await experimentApi.timeline(exp.value.condition)
+    if (!canceled) sleep.value = rows.some(row => row.eegStage) ? 'completed' : 'failed'
+  } catch { if (!canceled) sleep.value = 'failed' }
+}, { immediate: true })
 
 const stages = computed<Stage[]>(() => {
   const e = exp.value
@@ -54,18 +57,18 @@ const stages = computed<Stage[]>(() => {
       rows: [
         { id: 'video', label: '行为视频识别', detail: '识别动物行为状态并评估结果可信度', state: stateOf('video') },
         { id: 'decode', label: '钙神经信号分析', detail: '提取神经活动特征并生成状态标签', state: stateOf('decode') },
-        { id: 'sleep', label: 'EEG / EMG 睡眠分期', detail: '结合脑电与肌电信号识别睡眠阶段', state: e?.eegEmg ? done : wait },
+        { id: 'sleep', label: 'EEG / EMG 睡眠分期', detail: '结合脑电与肌电信号识别睡眠阶段', state: sleep.value },
       ],
     },
     {
       id: 'review-package', index: '03', title: '时间轴对齐与复核准备', desc: '统一时间基准',
       rows: [
         { id: 'align', label: '多模态时间轴对齐', detail: '统一行为视频、钙成像与脑电肌电的时间基准', state: stateOf('review-package') },
-        { id: 'conflicts', label: '待复核片段定位', detail: '自动标记可信度较低或结果不一致的片段', state: stateOf('review-package') },
+        { id: 'conflicts', label: '待复核片段定位', detail: '定位冲突、无法判定或低置信度区间', state: stateOf('review-package') },
       ],
     },
     {
-      id: 'visualization', index: '04', title: '3D 建模数据', desc: '生成神经网络可视化数据',
+      id: 'visualization', index: '04', title: '3D 建模数据', desc: '准备网络与活动数据',
       rows: [
         { id: 'viz', label: '3D 建模数据生成', detail: '神经活动 · 动态功能连接 · 建模参数', state: stateOf('visualization') },
         { id: 'verdict', label: '人工复核与结果确认', detail: '进入复核工作台确认最终状态标签', state: e?.imported ? done : wait },
@@ -75,25 +78,23 @@ const stages = computed<Stage[]>(() => {
   ]
 })
 
-const readyForReview = computed(() => run.value?.status === 'ready')
-const failed = computed(() => run.value?.status === 'failed')
+const readyForReview = computed(() => run.value?.status === 'ready' && sleep.value === 'completed' && run.value.stages.every(s => s.status === 'completed'))
+const failed = computed(() => run.value?.status === 'failed' || sleep.value === 'failed' || run.value?.stages.some(s => s.status === 'failed'))
 const activeTaskLabel = computed(() => run.value?.stage?.label ?? '')
 const progressPct = computed(() => run.value ? `${run.value.progress}%` : '—')
 const stateLabel: Record<NodeState, string> = { waiting: '等待', running: '运行中', completed: '已完成', failed: '失败' }
 
 async function goReview() {
-  if (!exp.value) return
-  await store.openReview()
-  router.push('/review')
+  if (!exp.value || !readyForReview.value) return
+  router.replace('/review')
 }
 
 onMounted(async () => {
   if (!store.selectedExperiment) await store.loadExperiments()
   // 已选择实验但还没有任务（例如直接刷新本页）时，向后端补建一个处理任务
-  else if (!store.processingRun && !store.processingError) void store.createProcessingRun()
-})
-watch(() => store.selectedExperiment, (experiment, previous) => {
-  if (experiment && experiment !== previous) void store.createProcessingRun(experiment.experimentId)
+  if (store.selectedExperiment && !store.processingError && (!store.processingRun ||
+    store.processingRun.experimentId !== store.selectedExperiment.experimentId ||
+    ['queued', 'running'].includes(store.processingRun.status))) void store.createProcessingRun()
 })
 onBeforeUnmount(() => store.stopProcessingPolling())
 </script>
@@ -109,6 +110,7 @@ onBeforeUnmount(() => store.stopProcessingPolling())
       <header class="proc__head">
         <div>
           <h1>数据处理流程</h1>
+          <p v-if="exp.dataNature === 'synthetic_demo'">演示数据使用预计算结果。分期状态依据任务结果或复核包中的有效分期记录显示。</p>
         </div>
         <div class="proc__exp">
           <span>当前实验</span>
@@ -118,8 +120,10 @@ onBeforeUnmount(() => store.stopProcessingPolling())
 
       <div class="proc__status" :class="{ done: readyForReview, failed }">
         <span v-if="store.processingError && !run">任务启动失败 · {{ store.processingError }}</span>
+        <span v-else-if="sleep === 'failed'">无法读取有效睡眠分期，请检查处理结果后重试</span>
         <span v-else-if="failed">处理任务失败，请重试</span>
-        <span v-else>{{ activeTaskLabel ? `正在处理 · ${activeTaskLabel}` : readyForReview ? '自动处理完成，可以进入人工复核' : '正在准备处理任务…' }}</span>
+        <span v-else>{{ activeTaskLabel ? `正在处理 · ${activeTaskLabel}` : readyForReview ? '处理结果已就绪，可以进入人工复核' : '正在检查处理结果…' }}</span>
+        <AppButton v-if="failed || store.processingError" @click="store.createProcessingRun()">重试处理</AppButton>
         <strong class="mono">{{ progressPct }}</strong>
       </div>
 
@@ -207,4 +211,9 @@ onBeforeUnmount(() => store.stopProcessingPolling())
 @media (prefers-reduced-motion: reduce) { .stage, .flow__arrow { animation: none; opacity: 1; transform: none; } }
 .proc__note { margin-top: 18px; color: var(--text-faint); font-size: 13px; text-align: center; }
 @media (max-width: 1100px) { .flow { flex-direction: column; } .flow__arrow { transform: rotate(90deg); } }
+@media(max-width:760px) {
+  .proc { padding:14px; }
+  .proc__head,.proc__status { flex-wrap:wrap; }
+  .proc__exp { max-width:100%; overflow-wrap:anywhere; }
+}
 </style>

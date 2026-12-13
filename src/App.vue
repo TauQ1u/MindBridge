@@ -39,7 +39,7 @@ const space = computed(() => {
 })
 const context = computed(() => {
   // 工作区内已由右侧条件轨承载实验条件，顶栏不重复展示。
-  if (route.name === 'mpfc') return ''
+  if (route.name === 'mpfc' || route.name === 'analysis') return ''
   const exp = store.selectedExperiment
   if (!exp) return ''
   return exp.displayName
@@ -104,4 +104,12 @@ function onReport() {
 .logout-btn { padding: 6px 14px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface); color: var(--text-muted); font-size: 13.5px; transition: all var(--dur); }
 .logout-btn:hover { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
 @media (max-width: 900px) { .topbar__context, .topbar__clock { display: none; } }
+@media (max-width: 760px) {
+  .topbar { padding:0 12px; }
+  .system-status,.topbar__space { display:none; }
+  .topbar__right { gap:7px; }
+  .logout-btn,.report-btn { padding:6px 9px; font-size:13px; }
+  .account-chip { max-width:100px; overflow:hidden; }
+}
+@media (max-width: 500px) { .account-chip { display:none; } }
 </style>

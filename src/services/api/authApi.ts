@@ -1,12 +1,9 @@
 import { apiBase, apiFetch } from '@/services/api/http'
+import { isStaticDemoMode } from './staticDemo'
 
 const DEMO_SESSION_KEY = 'mindbridge.demo.session'
-const DEMO_USERNAME = 'admin'
-const DEMO_PASSWORD_SHA256 = '0f57e5ad45da4aac9121026c08e2239573152609dda3bc185d2828aba8b4e0a2'
-
-function isStaticDemoMode() {
-  return !import.meta.env.VITE_API_BASE_URL
-}
+export const DEMO_USERNAME = import.meta.env.VITE_DEMO_USERNAME || 'admin'
+const DEMO_PASSWORD_SHA256 = import.meta.env.VITE_DEMO_PASSWORD_SHA256 || '3933045344a3a9ce4b01e2639c53d018f9bd9c7d766b32686966efc594ba88ae'
 
 async function sha256(value: string) {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
@@ -29,7 +26,7 @@ export class LoginError extends Error {
 
 export const authApi = {
   async login(username: string, password: string): Promise<{ user: string; expiresAt: string | null }> {
-    if (isStaticDemoMode()) {
+    if (isStaticDemoMode) {
       if (username !== DEMO_USERNAME || await sha256(password) !== DEMO_PASSWORD_SHA256) {
         throw new LoginError('用户名或密码错误', 401)
       }
@@ -55,7 +52,7 @@ export const authApi = {
   },
 
   async session(): Promise<AuthSession> {
-    if (isStaticDemoMode()) {
+    if (isStaticDemoMode) {
       try {
         const session = JSON.parse(sessionStorage.getItem(DEMO_SESSION_KEY) || 'null')
         if (session?.user === DEMO_USERNAME && new Date(session.expiresAt).getTime() > Date.now()) {
@@ -75,7 +72,7 @@ export const authApi = {
   },
 
   async logout(): Promise<void> {
-    if (isStaticDemoMode()) {
+    if (isStaticDemoMode) {
       sessionStorage.removeItem(DEMO_SESSION_KEY)
       return
     }

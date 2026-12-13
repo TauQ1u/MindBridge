@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { watch, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import ReviewRuleEditor from './ReviewRuleEditor.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import AppBadge from '@/components/ui/AppBadge.vue'
 import AppButton from '@/components/ui/AppButton.vue'
@@ -14,8 +15,11 @@ const router = useRouter()
 const store = useWorkspaceStore()
 const loading = ref(false)
 const error = ref(false)
+const editing = ref<Experiment | null>(null)
 
-onMounted(async () => {
+watch(() => props.open, async open => {
+  editing.value = null
+  if (!open) return
   loading.value = true
   error.value = false
   try {
@@ -25,7 +29,7 @@ onMounted(async () => {
   } finally {
     loading.value = false
   }
-})
+}, { immediate: true })
 
 // 三种原始模态：系统真实接收的初始数据
 const modalities = [
@@ -51,7 +55,8 @@ async function choose(e: Experiment) {
 
 <template>
   <AppModal :open="props.open" title="选择实验数据" sub="选择服务器已发现的实验，进入数据处理与一致性复核" width="880px" @close="emit('close')">
-    <div class="picker" v-if="!loading && !error">
+    <ReviewRuleEditor v-if="editing" :experiment="editing" @close="editing = null" @saved="store.reopenExperiment(editing); editing = null" />
+    <div class="picker" v-else-if="!loading && !error">
       <div class="picker__bar">
         <span class="picker__count">服务器已发现 {{ store.experiments.length }} 组小鼠实验数据</span>
       </div>
@@ -73,6 +78,7 @@ async function choose(e: Experiment) {
           </div>
 
           <div class="card__side">
+            <AppButton size="sm" variant="ghost" @click="editing = e">复核规则</AppButton>
             <AppBadge :tone="stageTone(e)">{{ stageLabel(e) }}</AppBadge>
             <AppButton size="sm" :variant="e.imported ? 'ghost' : 'primary'" @click.stop="choose(e)">{{ actionLabel(e) }}</AppButton>
           </div>
@@ -107,5 +113,5 @@ async function choose(e: Experiment) {
 .spinner { width: 28px; height: 28px; border-radius: 50%; border: 3px solid var(--brand-soft); border-top-color: var(--brand); animation: rot .7s linear infinite; }
 .picker-state p { color: var(--text-faint); margin-top: 14px; }
 @keyframes rot { to { transform: rotate(360deg); } }
-@media (max-width: 760px) { .card { grid-template-columns: 1fr; } .card__side { flex-direction: row; justify-content: space-between; align-items: center; } }
+@media (max-width: 760px) { .picker { padding:4px 10px; } .card__mods { grid-template-columns:repeat(auto-fit,minmax(80px,1fr)); } .card { grid-template-columns: 1fr; } .card__side { flex-direction: row; flex-wrap:wrap; justify-content: space-between; align-items: center; } }
 </style>

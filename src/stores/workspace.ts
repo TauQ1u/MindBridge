@@ -1,11 +1,12 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { experimentApi } from '@/services/api/experimentApi'
 import { moduleApi } from '@/services/api/moduleApi'
 import { toConditionViewModel, type ConditionViewModel } from '@/services/data/conditionAdapter'
 import type { Experiment, ProcessingRun, TimelineFrame, Neuron, ReportTask, DecoderModule, ModuleFrameEvidence, NeuronModuleProfile, ModuleHighlightMode } from '@/types/models'
 import { reportApi } from '@/services/api/reportApi'
-import { reviewApi } from '@/services/api/reviewApi'
+import { loadRecord, requireComplete, type RecordData } from '@/services/data/record'
+import { indexAt } from '@/utils/review'
 import { processingApi } from '@/services/api/processingApi'
 
 const IMPORT_KEY = 'mindbridge.importedConditions'
@@ -34,6 +35,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let pollTimer: number | null = null
   let pollToken = 0
   const timeline = ref<TimelineFrame[]>([])
+  const dataset = shallowRef<RecordData['dataset'] | null>(null)
+  const workspaceError = ref('')
+  let dataToken = 0
   const neurons = ref<Neuron[]>([])
   const edgeCounts = ref<number[]>([])
   const selectedExperiment = ref<Experiment | null>(null)
@@ -58,21 +62,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   const selectedCondition = computed<ConditionViewModel | null>(() => selectedExperiment.value ? toConditionViewModel(selectedExperiment.value) : null)
   const loadedExperiments = computed(() => experiments.value.filter(experiment => experiment.imported))
-  const duration = computed(() => timeline.value[timeline.value.length - 1]?.timestamp ?? 0)
+  const duration = computed(() => timeline.value[timeline.value.length - 1]?.endTime ?? 0)
 
   const currentFrame = computed(() => {
     const frames = timeline.value
     if (!frames.length) return undefined
-    let lo = 0
-    let hi = frames.length - 1
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1
-      if (frames[mid].timestamp < currentTimestamp.value) lo = mid + 1
-      else hi = mid
-    }
-    return frames[lo] ?? frames[frames.length - 1]
+    return frames[indexAt(frames, currentTimestamp.value, f => f.timestamp)]
   })
-  const disagreementCount = computed(() => timeline.value.filter(frame => frame.disagreement && !frame.reviewed).length)
+  const disagreementCount = computed(() => timeline.value.filter(frame => frame.reasons.length && !frame.reviewed).length)
   const currentEdgeCount = computed(() => {
     const frame = currentFrame.value
     const index = frame ? timeline.value.indexOf(frame) : -1
@@ -90,9 +87,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (evidence[mid].frameId < frame.frameId) lo = mid + 1
       else hi = mid
     }
-    return evidence[lo]?.frameId === frame.frameId ? evidence[lo] : null
+    const item = evidence[lo]
+    // 预计算贡献只解释原目标，不能把旧归因移植到人工改判的标签。
+    if (item?.frameId !== frame.frameId || item.targetLabel !== frame.finalLabel) return null
+    return item
   })
   const currentDecoderModule = computed<DecoderModule | null>(() => {
+    if (!currentModuleEvidence.value) return null
     const moduleId = currentModuleEvidence.value?.moduleId ?? selectedDecoderModuleId.value
     if (moduleId) return decoderModules.value.find(module => module.id === moduleId) ?? null
     /* 证据帧缺失 moduleId 时按当前行为/睡眠标签兜底匹配模块，
@@ -157,7 +158,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return experiment
       }
     }))
-    experiments.value = enriched.map(experiment => ({ ...experiment, imported: importedConditions.has(experiment.condition) }))
+    experiments.value = enriched.map(experiment => ({ ...experiment, imported: importedConditions.has(experiment.condition) && experiment.reviewStatus === 'finalized' && !!experiment.analysisReady }))
     if (selectedExperiment.value) {
       const refreshed = experiments.value.find(experiment => experiment.condition === selectedExperiment.value?.condition)
       if (refreshed) selectedExperiment.value = refreshed
@@ -167,31 +168,57 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         ?? experiments.value.find(experiment => experiment.imported)
       if (restored) {
         selectedExperiment.value = restored
-        hasImportedData.value = true
       }
     }
   }
-  async function loadWorkspaceData(conditionId = selectedExperiment.value?.condition) {
-    if (!conditionId) {
-      timeline.value = []; neurons.value = []; edgeCounts.value = []; visualizationMetadata.value = null
-      resetModuleState()
+  function clearRecord() {
+    resetReport()
+    dataToken++
+    timeline.value = []
+    neurons.value = []
+    edgeCounts.value = []
+    dataset.value = null
+    visualizationMetadata.value = null
+    hasImportedData.value = false
+    workspaceError.value = ''
+    playing.value = false
+    resetModuleState()
+  }
+
+  function displayRecord(record: RecordData) {
+    const data = record.dataset
+    dataset.value = data
+    timeline.value = record.timeline
+    neurons.value = Array.from(data.positions.keys(), id => ({
+      id, activity: data.frames[0]?.values[id] ?? 0,
+      activityTrace: data.frames.map(frame => frame.values[id] ?? NaN),
+    }))
+    edgeCounts.value = data.frames.map((_, i) => data.edgeFrames[i]?.length ?? 0)
+    visualizationMetadata.value = data.metadata
+  }
+
+  async function loadWorkspaceData() {
+    const exp = selectedExperiment.value
+    if (!exp?.imported) {
+      clearRecord()
+      selectedExperiment.value = null
       return
     }
-    const experiment = experiments.value.find(item => item.condition === conditionId) ?? selectedExperiment.value
-    const [frames, visualization, reviews] = await Promise.all([
-      experimentApi.timeline(conditionId),
-      experimentApi.visualization(conditionId),
-      experiment ? reviewApi.list(experiment.experimentId) : Promise.resolve([]),
-    ])
-    reviews.forEach(review => {
-      const frame = frames.find(item => item.frameId === review.frameId)
-      if (frame) { frame.finalLabel = review.finalLabel; frame.reviewed = true }
-    })
-    timeline.value = frames; neurons.value = visualization.neurons; edgeCounts.value = visualization.edgeCounts; visualizationMetadata.value = visualization.metadata
-    // Module 证据在人工确认 final_label 后的工作台阶段加载；复核会话中不发起
-    if (experiment?.imported) void startModuleJob(conditionId)
-    else resetModuleState()
+    if (hasImportedData.value && dataset.value?.conditionId === exp.condition) return
+    clearRecord()
+    const token = dataToken
+    try {
+      const record = requireComplete(await loadRecord(exp))
+      if (token !== dataToken) return
+      displayRecord(record)
+      hasImportedData.value = true
+      void startModuleJob(exp.condition)
+    } catch (error) {
+      if (token !== dataToken) return
+      workspaceError.value = error instanceof Error ? error.message : '加载实验失败'
+    }
   }
+
   /* ---- 统一处理任务：创建 → 轮询后端状态；页面只渲染 processingRun，不自行推导进度 ---- */
 
   function stopProcessingPolling() {
@@ -227,95 +254,112 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const run = await processingApi.createRun(experimentId)
       if (token !== pollToken) return
       processingRun.value = run
-      void pollProcessingRun(run.runId, token)
+      if (run.status === 'running' || run.status === 'queued') void pollProcessingRun(run.runId, token)
     } catch (error) {
       if (token !== pollToken) return
       processingError.value = error instanceof Error ? error.message : '处理任务创建失败'
     }
   }
 
+  function reopenExperiment(experiment: Experiment | null) {
+    if (!experiment?.imported) return
+    importedConditions.delete(experiment.condition)
+    persistImportedConditions(importedConditions)
+    experiment.imported = false
+    if (selectedExperiment.value?.condition === experiment.condition) {
+      clearRecord()
+      selectedExperiment.value = null
+      selectedNeuron.value = null
+      activeDrawer.value = null
+    }
+    resetReport()
+  }
+
   function selectExperiment(experiment: Experiment) {
-    // 选择实验 ≠ 导入完成：只有在一致性复核完成后才计入工作区
+    clearRecord()
     selectedExperiment.value = experiment
+    activeDrawer.value = null
     selectedNeuron.value = null
     currentTimestamp.value = 0
     playing.value = false
     activeStep.value = 'processing'
-    resetModuleState()
     void createProcessingRun(experiment.experimentId)
   }
   async function switchCondition(experiment: Experiment) {
+    if (!experiment.imported) throw new Error('请先完成该实验的复核和定稿')
     selectedExperiment.value = experiment
+    activeDrawer.value = null
     selectedNeuron.value = null
     currentTimestamp.value = 0
     playing.value = false
-    hasImportedData.value = true
-    /*
-     * analysisReady（复核已定稿）的实验从数据中心直接进入科研工作区，
-     * 与走完复核流程等价：登记为已导入，否则右侧条件轨为空、
-     * Module 贡献数据永远不加载（AI 贡献显示失效）。
-     */
-    if (!experiment.imported) {
-      experiment.imported = true
-      importedConditions.add(experiment.condition)
-      persistImportedConditions(importedConditions)
-      experiments.value = experiments.value.map(item => item.condition === experiment.condition ? { ...item, imported: true } : item)
-    }
     try { sessionStorage.setItem(ACTIVE_KEY, experiment.condition) } catch { /* ignore */ }
-    resetModuleState()
-    await loadWorkspaceData(experiment.condition)
-  }
-  async function openReview() {
-    activeStep.value = 'review'
     await loadWorkspaceData()
-    // 数据包中的 reviewed 只表示历史/预置结果；每次进入工作台都开启新的人工复核会话。
-    timeline.value = timeline.value.map(frame => frame.disagreement
-      ? { ...frame, reviewed: false, finalLabel: '' }
-      : frame)
   }
+
+  async function openReview() {
+    const exp = selectedExperiment.value
+    if (!exp) throw new Error('请选择实验')
+    activeStep.value = 'review'
+    clearRecord()
+    const token = dataToken
+    const record = await loadRecord(exp)
+    if (token !== dataToken) return
+    displayRecord(record)
+  }
+
   async function completeReview() {
+    const exp = selectedExperiment.value
+    if (!exp || !timeline.value.length || disagreementCount.value || timeline.value.some(f => !f.finalLabel)) {
+      throw new Error('请先完成所有待复核区间')
+    }
+    const token = dataToken
+    const result = await experimentApi.finalizeReview(exp.condition)
+    if (!result.finalized || !result.analysisReady) throw new Error('定稿结果尚未就绪，请稍后重试')
+    const record = requireComplete(await loadRecord(exp))
+    if (result.visualizationVersion && result.visualizationVersion !== record.dataset.version) {
+      throw new Error('当前可视化数据与定稿版本不一致，请稍后重试')
+    }
+    if (timeline.value.some((frame, i) => frame.reviewed && record.timeline[i]?.finalLabel !== frame.finalLabel)) {
+      throw new Error('定稿结果与已保存的裁决不一致，请检查复核记录后重试')
+    }
+    if (token !== dataToken) throw new Error('当前实验已切换')
+    displayRecord(record)
+    const confirmed = { ...exp, imported: true, reviewStatus: 'finalized', analysisReady: true }
+    selectedExperiment.value = confirmed
+    experiments.value = experiments.value.map(item => item.condition === exp.condition ? confirmed : item)
+    importedConditions.add(exp.condition)
+    persistImportedConditions(importedConditions)
+    try { sessionStorage.setItem(ACTIVE_KEY, exp.condition) } catch { /* ignore */ }
     activeStep.value = 'workspace'
     hasImportedData.value = true
-    if (selectedExperiment.value) {
-      selectedExperiment.value.imported = true
-      importedConditions.add(selectedExperiment.value.condition)
-      try { sessionStorage.setItem(ACTIVE_KEY, selectedExperiment.value.condition) } catch { /* ignore */ }
-      persistImportedConditions(importedConditions)
-      experiments.value = experiments.value.map(item => item.condition === selectedExperiment.value?.condition ? { ...item, imported: true } : item)
-      // 后端复核定稿：登记 finalized / analysisReady；失败不阻断本地演示流程
-      try { await experimentApi.finalizeReview(selectedExperiment.value.condition) } catch { /* 定稿失败仅影响服务端状态 */ }
-      await loadWorkspaceData(selectedExperiment.value.condition)
-    }
+    currentTimestamp.value = 0
+    void startModuleJob(exp.condition)
+  }
+  function resetReport() {
+    if (report.value.url) URL.revokeObjectURL(report.value.url)
+    report.value = { id: '', status: 'idle' }
   }
   async function generateReport() {
+    resetReport()
+    const token = dataToken
     report.value = { id: 'pending', status: 'generating' }
     try {
-      report.value = await reportApi.create({ conditionIds: loadedExperiments.value.map(experiment => experiment.condition), evidenceIds: [], template: 'comparison' })
-    } catch {
-      report.value = { id: 'failed', status: 'failed' }
+      const task = await reportApi.create({ experiments: loadedExperiments.value })
+      if (token === dataToken) report.value = task
+      else if (task.url) URL.revokeObjectURL(task.url)
+    } catch (err) {
+      report.value = { id: 'failed', status: 'failed', error: err instanceof Error ? err.message : '报告生成失败' }
     }
   }
   function selectNeuron(neuron: Neuron | null) {
     selectedNeuron.value = neuron
     activeDrawer.value = neuron ? 'neuron' : (activeDrawer.value === 'neuron' ? null : activeDrawer.value)
   }
-  function setTimestamp(timestamp: number) { currentTimestamp.value = timestamp }
+  function setTimestamp(timestamp: number) { currentTimestamp.value = Math.min(Math.max(timestamp, 0), duration.value) }
 
-  /*
-   * 切换 AI 贡献高亮模式。
-   * 若当前帧没有贡献数据（如数据集中 rearing 片段不参与归因），
-   * 自动跳到最近的有证据帧，保证选择后立即在 3D 中看到高亮。
-   */
   function setModuleHighlightMode(mode: ModuleHighlightMode) {
+    // 切换高亮不改变研究人员选定的时间区间。
     moduleHighlightMode.value = mode
-    if (mode === 'none' || currentModuleEvidence.value?.moduleId || !moduleFrameEvidence.value.length) return
-    const frameId = currentFrame.value?.frameId ?? 0
-    let nearest: ModuleFrameEvidence | null = null
-    for (const evidence of moduleFrameEvidence.value) {
-      if (!evidence.moduleId) continue
-      if (!nearest || Math.abs(evidence.frameId - frameId) < Math.abs(nearest.frameId - frameId)) nearest = evidence
-    }
-    if (nearest) setTimestamp(nearest.timestamp)
   }
   function setPlaying(value: boolean) {
     if (value && (!hasImportedData.value || duration.value <= 0)) return
@@ -329,7 +373,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
      保证每次登录后界面回到初始（实验条件需重新导入） */
   function resetSessionData() {
     stopProcessingPolling()
-    resetModuleState()
+    clearRecord()
     experiments.value = []
     importedConditions.clear()
     processingRun.value = null
@@ -357,12 +401,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   return {
-    experiments, processingRun, processingError, timeline, neurons, selectedExperiment, selectedCondition, selectedNeuron,
+    experiments, processingRun, processingError, workspaceError, dataset, timeline, neurons, selectedExperiment, selectedCondition, selectedNeuron,
     currentTimestamp, activeStep, report, hasImportedData, playing, playbackSpeed, activeDrawer, visualizationMetadata,
     moduleJobStatus, decoderModules, moduleFrameEvidence, neuronModuleProfiles, selectedDecoderModuleId, moduleHighlightMode,
     loadedExperiments, duration, currentFrame, disagreementCount, currentEdgeCount,
     currentModuleEvidence, currentDecoderModule, currentTopContributionNeurons, currentTopNeuronIds, highlightedNeuronIds,
-    loadExperiments, loadWorkspaceData, createProcessingRun, pollProcessingRun, stopProcessingPolling, startModuleJob, selectExperiment, switchCondition, openReview,
+    loadExperiments, loadWorkspaceData, createProcessingRun, pollProcessingRun, stopProcessingPolling, startModuleJob, reopenExperiment, selectExperiment, switchCondition, openReview,
     completeReview, generateReport, selectNeuron, setTimestamp, setModuleHighlightMode, setPlaying, setPlaybackSpeed, resetFlow, resetSessionData,
   }
 })

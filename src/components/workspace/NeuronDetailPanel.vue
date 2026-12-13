@@ -31,7 +31,7 @@ const frameContribution = computed(() => {
 
 const rows = computed(() => {
   if (!neuron.value) return []
-  const numberOrDash = (value: number | undefined, digits: number) => value === undefined ? '—' : value.toFixed(digits)
+  const numberOrDash = (value: number | undefined, digits: number) => value === undefined || !Number.isFinite(value) ? '—' : value.toFixed(digits)
   const unassigned = '未归入特定行为模块'
   const contributionText = (() => {
     const item = frameContribution.value
@@ -39,9 +39,13 @@ const rows = computed(() => {
     const sign = item.contribution >= 0 ? '+' : '−'
     return `${sign}${Math.abs(item.contribution).toFixed(2)}（${item.contribution >= 0 ? '支持' : '抑制'}）`
   })()
+  const point = store.dataset?.positions.get(neuron.value.id)
+  const value = store.dataset?.frames[store.currentFrame?.frameId ?? 0]?.values[neuron.value.id]
   return [
     { k: '神经元 ID', v: neuron.value.id, mono: true },
-    { k: '当前活动强度', v: neuron.value.activity.toFixed(2), mono: true },
+    { k: '当前活动强度', v: numberOrDash(value ?? undefined, 4), mono: true },
+    { k: 'ROI 坐标', v: point ? [point.x, point.y, ...(point.zAnatomical ? [point.z] : [])].join(', ') : '—', mono: true },
+    { k: '功能模块', v: point && point.moduleId >= 0 ? String(point.moduleId) : '—', mono: true },
     { k: '重要性', v: numberOrDash(neuron.value.importance, 2), mono: true },
     { k: '效应量', v: numberOrDash(neuron.value.effectSize, 2), mono: true },
     { k: 'q 值', v: numberOrDash(neuron.value.qValue, 3), mono: true },
@@ -60,11 +64,13 @@ const moduleBadgeColor = computed(() => profileModule.value?.color ?? undefined)
 const trace = computed(() => {
   const values = neuron.value?.activityTrace ?? []
   if (!values.length) return ''
-  const min = Math.min(...values)
-  const max = Math.max(...values)
+  const finite = values.filter(Number.isFinite)
+  if (!finite.length) return ''
+  const min = Math.min(...finite)
+  const max = Math.max(...finite)
   const span = Math.max(max - min, 0.0001)
   const step = Math.max(1, Math.floor(values.length / 120))
-  const sampled = values.filter((_, index) => index % step === 0)
+  const sampled = finite.filter((_, index) => index % step === 0)
   return sampled.map((value, index) => `${(index / Math.max(1, sampled.length - 1)) * 320},${(110 - ((value - min) / span) * 100).toFixed(1)}`).join(' ')
 })
 </script>

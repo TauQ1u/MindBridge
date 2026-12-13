@@ -24,7 +24,9 @@ import {
   edgeWidthFromWeight,
   getEdgeKey,
   neuronScaleFromSignal,
-  stateActivityColor,
+  moduleColor,
+  normalizedActivity,
+  type NeuronPosition,
   type Edge,
   type NeuronFrame,
 } from './neuronUtils'
@@ -101,7 +103,8 @@ export interface NeuronSceneProps {
   sizes: Map<string, number>
   positions: Map<string, THREE.Vector3>
   edges: Edge[]
-  extent: number
+  coordinates: Map<string, NeuronPosition>
+  norm: Record<string, { p05: number; p95: number }>
   hasActivityData: boolean
   resetSignal: number
   /**
@@ -325,7 +328,8 @@ export function NeuronScene({
   sizes,
   positions,
   edges,
-  extent,
+  coordinates,
+  norm,
   hasActivityData,
   resetSignal,
   transitionMs,
@@ -366,7 +370,7 @@ export function NeuronScene({
     transitionMs ?? EDGE_TRANSITION_MS,
   )
   transitionMsRef.current =
-    transitionMs ?? EDGE_TRANSITION_MS
+    Math.max(1, transitionMs ?? EDGE_TRANSITION_MS)
 
   const meshMapRef = useRef(
     new Map<string, THREE.Mesh>(),
@@ -1778,8 +1782,8 @@ useEffect(() => {
 }, [edges, positions])
 
   /*
-   * 更新神经元颜色（对调后新标准）：
-   * 色相 = 当前状态色系，深浅 = 兴奋程度（钙活动值）。
+   * 更新神经元颜色。
+   * 色相对应功能模块，亮度和大小使用各节点的 P5 / P95。
    * 当前颜色作为起点，目标颜色作为终点。
    */
   useEffect(() => {
@@ -1791,11 +1795,8 @@ useEffect(() => {
       return
     }
 
-    const stateKey =
-      frame.behavior || frame.sleepStage || ''
-
     const white = new THREE.Color(0xffffff)
-    const moduleColor =
+    const highlightTint =
       highlightActive && highlightColor
         ? new THREE.Color(highlightColor)
         : null
@@ -1833,9 +1834,10 @@ useEffect(() => {
         ? frame.values[id] ?? null
         : null
 
-      const targetColor = new THREE.Color(
-        stateActivityColor(stateKey, value, extent),
-      )
+      const activity = normalizedActivity(value, norm[id])
+      const targetColor = new THREE.Color(activity == null ? MISSING_ACTIVITY_COLOR
+        : moduleColor(coordinates.get(id)?.moduleId ?? -1))
+      targetColor.multiplyScalar(.22 + .78 * (activity ?? 0))
 
       /*
        * AI 贡献模块高亮层：
@@ -1850,7 +1852,7 @@ useEffect(() => {
           const isTop =
             topNeuronIds?.has(id) ?? false
           targetColor.copy(
-            moduleColor ?? targetColor,
+            highlightTint ?? targetColor,
           )
           targetColor.lerp(
             white,
@@ -1861,17 +1863,7 @@ useEffect(() => {
           targetIntensity = 0.07
         }
       } else {
-        targetIntensity =
-          value === null
-            ? 0.2
-            : 0.35 +
-              clamp(
-                Math.abs(value) /
-                  Math.max(extent, 0.0001),
-                0,
-                1,
-              ) *
-                1.8
+        targetIntensity = .35 + (activity ?? 0) * .65
       }
 
       const currentIntensity =
@@ -1904,7 +1896,7 @@ useEffect(() => {
       ? performance.now()
       : 0
   }, [
-    extent,
+    coordinates, norm,
     frame,
     hasActivityData,
     highlightKey,
@@ -1912,11 +1904,7 @@ useEffect(() => {
   ])
 
   /*
-   * 更新神经元大小（对调后新标准）：
-   * 大小 = 兴奋程度，与颜色深浅共用同一刻度
-   * （(值+量程)/(2×量程) → 0.9–2.6 倍），
-   * 保证「浅+小=抑制、深+大=兴奋」读图自洽。
-   * 大小只新增一个数据通道，不改变颜色/连线/位置逻辑。
+   * 节点大小和亮度共用逐神经元归一化值。
    */
   useEffect(() => {
     const meshes = meshMapRef.current
@@ -1935,15 +1923,7 @@ useEffect(() => {
         ? frame.values[id] ?? null
         : null
 
-      const activitySignal =
-        value === null
-          ? null
-          : clamp(
-              (value + Math.max(extent, 0.0001)) /
-                (Math.max(extent, 0.0001) * 2),
-              0,
-              1,
-            )
+      const activitySignal = normalizedActivity(value, norm[id])
 
       const targetScale =
         neuronScaleFromSignal(
@@ -1975,7 +1955,7 @@ useEffect(() => {
       ? performance.now()
       : 0
   }, [
-    extent,
+    coordinates, norm,
     frame,
     hasActivityData,
     highlightKey,

@@ -15,7 +15,6 @@ function reset() {
   store.setPlaying(false)
   store.setTimestamp(0)
 }
- onBeforeUnmount(() => {})
 
 // ---- 行为轨：final_label 分段；颜色按标签出现顺序分配，不绑定语义 ----
 const palette = ['#12a594', '#2f7ef7', '#8b7cf6', '#e5a323', '#1faa6b', '#e15b78', '#63a9e8']
@@ -28,11 +27,12 @@ const segments = computed(() => {
     const label = frame.finalLabel || '待复核'
     if (!colorOf.has(label)) colorOf.set(label, label === '待复核' ? '#c3cfdf' : palette[colorOf.size % palette.length])
     const last = result[result.length - 1]
-    if (last && last.label === label) last.end = frame.timestamp
-    else result.push({ start: frame.timestamp, end: frame.timestamp, label, color: colorOf.get(label)! })
+    if (last && last.label === label && !frame.seamBefore) last.end = frame.endTime
+    else result.push({ start: frame.timestamp, end: frame.endTime, label, color: colorOf.get(label)! })
   }
   return result
 })
+const seams = computed(() => store.timeline.filter(f => f.seamBefore))
 const legendLabels = computed(() => {
   const seen = new Map<string, string>()
   for (const seg of segments.value) if (!seen.has(seg.label)) seen.set(seg.label, seg.color)
@@ -83,6 +83,7 @@ function commitSeek(ratio: number) {
 function onTrackDown(e: PointerEvent) {
   if (!store.hasImportedData || !track.value) return
   try { track.value.setPointerCapture(e.pointerId) } catch { /* 合成事件无活动指针，可安全忽略 */ }
+  store.setPlaying(false)
   dragging.value = true
   commitSeek(ratioFromEvent(e))
 }
@@ -103,7 +104,7 @@ onBeforeUnmount(() => { if (scrubRaf) cancelAnimationFrame(scrubRaf) })
 const cursorPct = computed(() => store.duration > 0 ? (store.currentTimestamp / store.duration) * 100 : 0)
 function segStyle(seg: { start: number; end: number; color: string }) {
   const left = (seg.start / store.duration) * 100
-  const width = Math.max(((seg.end - seg.start) / store.duration) * 100, 100 / Math.max(store.timeline.length, 1))
+  const width = ((seg.end - seg.start) / store.duration) * 100
   return { left: `${left}%`, width: `${width}%`, background: seg.color }
 }
 
@@ -148,6 +149,8 @@ function doJump() {
     <div class="tl-tracks" ref="track" :class="{ disabled: !store.hasImportedData, dragging }"
       @pointerdown="onTrackDown" @pointermove="onTrackMove" @pointerup="onTrackUp" @pointerleave="hoverPct = null">
       <div class="tl-behavior">
+        <i v-for="seam in seams" :key="seam.frameId" class="seam"
+          :style="{ left: seam.timestamp / store.duration * 100 + '%' }" title="片段拼接处" />
         <template v-if="segments.length">
           <span v-for="(seg, i) in segments" :key="i" class="seg" :style="segStyle(seg)"
             :title="`${formatTimestamp(seg.start)} · ${seg.label === '待复核' ? seg.label : withBehaviorZh(seg.label)}`"></span>
@@ -215,4 +218,11 @@ function doJump() {
 .tl-jump button:disabled { cursor: not-allowed; }
 .tl-time { color: var(--text-muted); font-size: 14.5px; }
 @media (max-width: 1100px) { .tl-legend { display: none; } }
+.seam { position:absolute; height:100%; z-index:1; border-left:2px dashed white; }
+@media (max-width:760px) {
+  .timeline { flex-wrap:wrap; justify-content:space-between; gap:4px; }
+  .tl-tracks { order:-1; flex-basis:100%; }
+  .tl-time { font-size:11px; }
+  .tl-controls { gap:3px; }
+}
 </style>

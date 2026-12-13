@@ -1,6 +1,6 @@
 import Papa from 'papaparse'
-import type { Experiment, TimelineFrame, Neuron } from '@/types/models'
-import { visualizationApi } from '@/services/api/visualizationApi'
+import type { Experiment, TimelineFrame } from '@/types/models'
+import { cleanLabel, confidence } from '@/utils/review'
 import { apiFetch } from '@/services/api/http'
 import { fetchStaticJson, fetchStaticText, isStaticDemoMode, readDemoState, writeDemoState } from '@/services/api/staticDemo'
 
@@ -26,30 +26,7 @@ function conditionPath(conditionId: string) {
 export const experimentApi = {
   async list(): Promise<Experiment[]> {
     if (isStaticDemoMode) {
-      const definitions = [
-        { condition: 'healthy', displayName: '健康' },
-        { condition: 'cort_like', displayName: '抑郁' },
-        { condition: 'ketamine_like_recovery', displayName: '给药后恢复' },
-      ]
-      const imported = new Set<string>(readDemoState('imported', []))
-      return definitions.map(({ condition, displayName }) => ({
-        experimentId: `MOUSE1-${condition}`,
-        mouseId: 'mouse1',
-        condition,
-        displayName,
-        collectedAt: '2026-09-21T10:00:00+08:00',
-        completeness: 100,
-        video: true,
-        calcium: true,
-        eegEmg: true,
-        stage: 'visualization',
-        packages: { rawInput: true, review: true, visualization: true, moduleEvidence: true },
-        discovered: true,
-        imported: imported.has(condition),
-        dataNature: 'synthetic_demo',
-        reviewStatus: readDemoState<Record<string, boolean>>('finalized', {})[condition] ? 'finalized' : 'pending',
-        analysisReady: Boolean(readDemoState<Record<string, boolean>>('finalized', {})[condition]),
-      }))
+      return fetchStaticJson<Experiment[]>('experiments.json')
     }
     return fetchJson<Experiment[]>('/api/experiments')
   },
@@ -64,7 +41,7 @@ export const experimentApi = {
   },
 
   /** 一致性复核定稿：登记 finalized / analysisReady，后端校验无遗留冲突 */
-  async finalizeReview(conditionId: string): Promise<{ finalized: boolean; analysisReady: boolean }> {
+  async finalizeReview(conditionId: string): Promise<{ finalized: boolean; analysisReady: boolean; visualizationVersion?: string }> {
     if (isStaticDemoMode) {
       const finalized = readDemoState<Record<string, boolean>>('finalized', {})
       finalized[conditionId] = true
@@ -72,8 +49,11 @@ export const experimentApi = {
       return { finalized: true, analysisReady: true }
     }
     const response = await apiFetch(`/api/experiments/${conditionPath(conditionId)}/review/finalize`, { method: 'POST' })
-    if (!response.ok) throw new Error(`复核定稿失败 (${response.status})`)
-    return response.json() as Promise<{ finalized: boolean; analysisReady: boolean }>
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null)
+      throw new Error(detail?.error || `复核定稿失败 (${response.status})`)
+    }
+    return response.json() as Promise<{ finalized: boolean; analysisReady: boolean; visualizationVersion?: string }>
   },
 
   async timeline(conditionId: string): Promise<TimelineFrame[]> {
@@ -90,27 +70,22 @@ export const experimentApi = {
     return rows.map((row, index) => ({
       frameId: Number(row.frame_id ?? index),
       timestamp: Number(row.timestamp_s ?? 0),
-      videoLabel: String(row.video_behavior ?? ''),
-      videoConf: Number(row.video_behavior_conf ?? 0),
-      neuralLabel: String(row.neural_behavior ?? row.neural_sleep_stage ?? ''),
-      neuralConf: Number(row.neural_behavior_conf ?? row.neural_sleep_conf ?? 0),
-      sleepStage: String(row.final_sleep_stage ?? row.eeg_sleep_stage ?? ''),
-      disagreement: Number(row.disagreement ?? 0) === 1,
-      reviewed: Number(row.reviewed ?? 0) === 1,
-      finalLabel: String(row.final_behavior ?? row.final_sleep_stage ?? ''),
+      videoLabel: cleanLabel(row.video_behavior),
+      videoConf: confidence(row.video_behavior_conf),
+      neuralLabel: cleanLabel(row.neural_behavior),
+      neuralConf: confidence(row.neural_behavior_conf),
+      eegStage: cleanLabel(row.eeg_sleep_stage),
+      eegConf: confidence(row.eeg_sleep_conf),
+      neuralStage: cleanLabel(row.neural_sleep_stage),
+      neuralStageConf: confidence(row.neural_sleep_conf),
+      sleepStage: cleanLabel(row.final_sleep_stage),
+      reviewType: String(row.review_type || 'none'),
+      reasons: [],
+      endTime: 0, videoFrameStart: 0, eegSampleStart: 0, eegSampleEnd: 0, seamBefore: false,
+      disagreement: Number(row.disagreement) === 1,
+      reviewed: false,
+      finalLabel: cleanLabel(row.final_behavior),
     }))
-  },
-
-  async visualization(conditionId: string): Promise<{ neurons: Neuron[]; edgeCounts: number[]; metadata: Record<string, unknown> | null }> {
-    const dataset = await visualizationApi.loadCondition(conditionPath(conditionId))
-    const firstFrame = dataset.frames[0]
-    const neurons = Array.from(dataset.positions.keys()).map((id) => ({
-      id,
-      activity: firstFrame?.values[id] ?? 0,
-      activityTrace: dataset.frames.map((frame) => frame.values[id]).filter((value): value is number => typeof value === 'number'),
-    }))
-    const edgeCounts = dataset.frames.map((_, index) => (dataset.edgeFrames[index] ?? []).length)
-    return { neurons, edgeCounts, metadata: dataset.metadata }
   },
 
   behaviorStats(conditionId: string): Promise<BehaviorStats> {
